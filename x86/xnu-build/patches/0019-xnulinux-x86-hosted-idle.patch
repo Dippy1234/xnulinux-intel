@@ -1,0 +1,37 @@
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+index bb1900a..1d0182d 100644
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -43,6 +43,9 @@
+ #include <kern/processor.h>
+ #include <kern/timer_queue.h>
+ #include <i386/cpu_threads.h>
++#if XNULINUX_X86
++#include <xnulinux_x86/xnulinux_x86_host.h>
++#endif
+ #include <i386/pmCPU.h>
+ #include <i386/cpuid.h>
+ #include <i386/rtclock_protos.h>
+@@ -171,9 +174,22 @@ machine_idle(void)
+ 		 * cause problems in some MP configurations w.r.t. the APIC
+ 		 * stopping during a GV3 transition).
+ 		 */
++#if XNULINUX_X86
++		extern struct xnulinux_x86_host *xnulinux_host;
++		if (xnulinux_host != NULL && xnulinux_host->idle != NULL) {
++			/*
++			 * Hosted: Linux waits, with its own idle, until XNU's timer deadline, and comes back with an
++			 * interrupt pending if the deadline is due; it is taken here, as one that ends a hlt.
++			 */
++			xnulinux_host->idle();
++			__asm__ volatile ("sti; nop; nop; cli" ::: "memory");
++		} else
++#endif
++		{
+ 		pal_hlt();
+ 		/* Once woken, re-disable interrupts. */
+ 		pal_cli();
++		}
+ 	}
+ 
+ 	/*

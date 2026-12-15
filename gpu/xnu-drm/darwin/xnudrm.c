@@ -29,6 +29,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <IOKit/IOKitLib.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 #include "drm-uapi/drm.h"
 #include "drm-uapi/virtgpu_drm.h"
 #include "xnudrm_proto.h"
@@ -84,15 +87,47 @@ static void forget_sfd(int fd)
 
 static int debug(void) { static int d = -1; if (d < 0) d = getenv("XNUDRM_DEBUG") != NULL; return d; }
 
+/* Slot (0 = primary iGPU, 1 = dGPU) selected by the caller before opening a Venus instance. */
+static __thread uint32_t gOpenSlot = 0;
+
+__attribute__((visibility("default"))) void xnudrm_set_open_slot(uint32_t slot);
+__attribute__((visibility("default"))) void xnudrm_set_open_slot(uint32_t slot) { gOpenSlot = slot; }
+
+static io_service_t match_accel_slot(uint32_t slot)
+{
+#ifdef __APPLE__
+	CFMutableDictionaryRef m = IOServiceMatching("XnuCpuMetalAccelerator");
+	if (!m) return 0;
+	CFMutableDictionaryRef props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (props) {
+		int32_t v = (int32_t)slot;
+		CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
+		if (num) {
+			CFDictionarySetValue(props, CFSTR("XnuGpuSlot"), num);
+			CFRelease(num);
+		}
+		CFDictionarySetValue(m, CFSTR(kIOPropertyMatchKey), props);
+		CFRelease(props);
+	}
+	return IOServiceGetMatchingService(kIOMainPortDefault, m);
+#else
+	(void)slot;
+	return IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuCpuMetalAccelerator"));
+#endif
+}
+
 static int open_conn(io_connect_t *c)
 {
-	/* the user client hangs off the Metal accelerator (an IOAccelerator: sandboxes let drawing processes open it) */
-	io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuCpuMetalAccelerator"));
-	if (!sv) sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuDrm"));
-	if (!sv) { if (debug()) fprintf(stderr, "xnudrm: no XnuDrm service\n"); return -ENODEV; }
+	/* the user client hangs off the Metal accelerator matching gOpenSlot */
+	uint32_t slot = gOpenSlot;
+	io_service_t sv = match_accel_slot(slot);
+	if (!sv && slot == 0) sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuCpuMetalAccelerator"));
+	if (!sv && slot == 0) sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuDrm"));
+	if (!sv) { if (debug()) fprintf(stderr, "xnudrm: no XnuDrm service for slot %u\n", slot); return -ENODEV; }
 	kern_return_t kr = IOServiceOpen(sv, mach_task_self(), XNUDRM_CONNECT_TYPE, c);
 	IOObjectRelease(sv);
-	if (kr != KERN_SUCCESS) { if (debug()) fprintf(stderr, "xnudrm: IOServiceOpen %#x\n", kr); return -EIO; }
+	if (kr != KERN_SUCCESS) { if (debug()) fprintf(stderr, "xnudrm: IOServiceOpen slot %u %#x\n", slot, kr); return -EIO; }
 	if (!buf) buf = malloc(sizeof(struct xnudrm_hdr) + XNUDRM_MAX_MSG);
 	if (!buf) { IOServiceClose(*c); return -ENOMEM; }
 	return 0;
@@ -399,7 +434,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 	 * poll with VIRTGPU_WAIT_NOWAIT and sleep in macOS userspace with exponential backoff up to 2 ms. */
 	if ((request & 0xff) == DRM_COMMAND_BASE + DRM_VIRTGPU_WAIT && arg &&
 	    !(((struct drm_virtgpu_3d_wait *)arg)->flags & VIRTGPU_WAIT_NOWAIT)) {
-		long delay_ns = 100000;	/* 100 us -> 2 ms */
+		long delay_ns = 50000;	/* 50 us -> 500 us */
 		for (;;) {
 			struct drm_virtgpu_3d_wait nw = *(struct drm_virtgpu_3d_wait *)arg;
 			nw.flags |= VIRTGPU_WAIT_NOWAIT;
@@ -413,9 +448,9 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 			}
 			struct timespec d = { 0, delay_ns };
 			nanosleep(&d, NULL);
-			if (delay_ns < 2000000) {
+			if (delay_ns < 500000) {
 				delay_ns <<= 1;
-				if (delay_ns > 2000000) delay_ns = 2000000;
+				if (delay_ns > 500000) delay_ns = 500000;
 			}
 		}
 	}
@@ -424,6 +459,26 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 	int r = conn ? do_ioctl(request, arg) : -EBADF;
 	pthread_mutex_unlock(&lk);
 	if (r) { errno = -r; return -1; }
+	return 0;
+}
+
+/* size bytes of this process at ptr as a resource of the node: the GPU uses these very pages, wired until GEM_CLOSE. */
+int xnudrm_guest_blob(int fd, void *ptr, uint64_t size, uint32_t *bo_handle, uint32_t *res_id)
+{
+	pthread_mutex_lock(&lk);
+	io_connect_t c = node_conn(fd);
+	pthread_mutex_unlock(&lk);
+	uint64_t in[2] = { (uint64_t)(uintptr_t)ptr, size }, out[2] = { 0, 0 };
+	uint32_t nout = 2;
+	if (!c) { errno = EBADF; return -1; }
+	kern_return_t kr = IOConnectCallScalarMethod(c, 4, in, 2, out, &nout);
+	if (kr != KERN_SUCCESS) {
+		if (debug()) fprintf(stderr, "xnudrm: guest blob of %llu bytes at %p: %#x\n", (unsigned long long)size, ptr, kr);
+		errno = EINVAL;
+		return -1;
+	}
+	*bo_handle = (uint32_t)out[0];
+	*res_id = (uint32_t)out[1];
 	return 0;
 }
 
@@ -524,7 +579,7 @@ int xnudrm_poll(struct pollfd *fds, nfds_t n, int timeout)
 {
 	struct timespec t0, now;
 	struct pollfd rest[n + 1];		/* fds without the sandbox fences */
-	long delay_ns = 100000;	/* 100 us -> 2 ms */
+	long delay_ns = 50000;	/* 50 us -> 500 us */
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (;;) {
 		int pending = 0, ready = 0, err = 0, n_sf = 0, n_rest = 0;
@@ -571,12 +626,12 @@ int xnudrm_poll(struct pollfd *fds, nfds_t n, int timeout)
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
 		if (timeout >= 0 && ms >= timeout) return 0;
-		/* each check stops the hosted CPU for one host call: back off exponentially up to 2 ms */
+		/* each check stops the hosted CPU for one host call: back off exponentially up to 500 us */
 		struct timespec d = { 0, delay_ns };
 		nanosleep(&d, NULL);
-		if (delay_ns < 2000000) {
+		if (delay_ns < 500000) {
 			delay_ns <<= 1;
-			if (delay_ns > 2000000) delay_ns = 2000000;
+			if (delay_ns > 500000) delay_ns = 500000;
 		}
 	}
 }

@@ -1,9 +1,11 @@
 xnulinux is made of parts under different licenses, kept apart along the line between the Linux kernel and XNU.
 Each source file names its license in an SPDX-License-Identifier line; the full texts are in LICENSES/:
 
-  GPL-2.0-only         fki-ko/, linux/, scripts/, tools/, tests/, docs/, gpu/xnu-drm/ (xnudrmd, test/), gpu/venus/
+  GPL-2.0-only         fki-ko/, linux/, scripts/, tools/, tests/, docs/, gpu/xnu-drm/ (xnudrmd, test/), gpu/venus/,
+                       x86/ (fxk/, xnu86/, test/, xnu-build/, kcgen/, kexts/build.py)
   GPL-2.0-or-later     gpu/xnu-cpu-metal/, gpu/xnu-m2v-remote/
-  APSL-2.0             xnu-ko/, xnu-patches/, kexts/ (kexts/free/compat/ too)
+  APSL-2.0             xnu-ko/, xnu-patches/, kexts/ (kexts/free/compat/ too), x86/xnu-build/patches/, x86/kexts/ (but build.py)
+  BSD-2-Clause         x86/include/ (the interface between x86/xnu86 and XNU)
   BSD-2-Clause-Patent  kexts/XnuDisplay/, kexts/XnuEthernet/, kexts/XnuInput/ (from macOS-DroidVM),
                        gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalShim.h (from UniXNU/AdrenoMetal)
   MIT                  gpu/xnu-drm/darwin/, gpu/xnu-drm/test/, gpu/xnu-drm/xnudrm_proto.h; the patches to Mesa and virglrenderer

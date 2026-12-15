@@ -2,6 +2,16 @@
 
 Run macOS userspace on Linux by loading the macOS kernel into it.
 
+> **This fork** adds an x86_64 (Intel) port: macOS 27.2.1 on a Razer Blade 15 (Core i7-11800H, Intel UHD Graphics,
+> RTX 3080 Laptop), with Metal on the Intel GPU (Metal 3 and Metal 4 command model through metal2vulkan) and the
+> NVIDIA GPU (through [nvdriver](https://github.com/nvdriver/nvdriver)) available to apps. Start with
+> [`x86/README.md`](x86/README.md) and [`docs/x86_64-boot.md`](docs/x86_64-boot.md). Credits: [`CREDITS.md`](CREDITS.md).
+>
+> **What it is not:** a download that installs macOS. No Apple software is included, and the part that unlocks
+> Apple's protected programs is not included either: see
+> [Unlocking Apple's protected programs](docs/x86_64-boot.md#unlocking-apples-protected-programs). It is experimental:
+> expect crashes, and keep backups. Not affiliated with Apple, NVIDIA or Razer.
+
 xnulinux builds XNU, the open-source kernel of macOS, from Apple's published sources and runs it as a loadable kernel
 module (`xnu.ko`) inside an unmodified arm64 Linux kernel. The hosted XNU drives the CPU and MMU directly, so macOS
 processes run natively next to Linux processes on the same CPUs, with no hypervisor between them. Linux lends XNU its

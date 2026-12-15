@@ -1,0 +1,240 @@
+diff --git a/bsd/dev/i386/systemcalls.c b/bsd/dev/i386/systemcalls.c
+index a352414..8c2d92b 100644
+--- a/bsd/dev/i386/systemcalls.c
++++ b/bsd/dev/i386/systemcalls.c
+@@ -77,6 +77,160 @@ extern const char *syscallnames[];
+ 	                            ((code) == SYS_kdebug_trace64) || \
+ 	                            ((code) == SYS_kdebug_trace_string))
+ 
++#if XNULINUX_X86
++/*
++ * A debugging aid while macOS's user space is brought up hosted: boot-arg xnulinux_trace=N prints the first N system
++ * calls and Mach traps of launchd (pid 1), then up to 1000 more that fail: number, name, first arguments, result,
++ * and the path or sysctl name they carry (sysctl's numeric name, and the name a name-to-number lookup is given). No
++ * boot-arg, no trace.
++ */
++#include <pexpert/pexpert.h>
++
++extern const char *mach_syscall_name_table[];
++void xnulinux_trace_mach(int call, const uint64_t *a, kern_return_t kr, int returns_port);
++
++static int xnulinux_trace_all = -1;
++static int xnulinux_trace_err;
++
++static bool
++xnulinux_trace_want(proc_t p, bool failed)
++{
++	if (__improbable(xnulinux_trace_all < 0)) {
++		int n = 0;
++
++		if (!PE_parse_boot_argn("xnulinux_trace", &n, sizeof(n)) || n < 0) {
++			n = 0;
++		}
++		xnulinux_trace_err = n ? 1000 : 0;
++		xnulinux_trace_all = n;
++	}
++	if (xnulinux_trace_all == 0 && xnulinux_trace_err == 0) {
++		return false;
++	}
++	if (p == PROC_NULL || proc_pid(p) != 1) {
++		return false;
++	}
++	if (xnulinux_trace_all > 0) {
++		xnulinux_trace_all--;
++		return true;
++	}
++	if (failed && xnulinux_trace_err > 0) {
++		xnulinux_trace_err--;
++		return true;
++	}
++	return false;
++}
++
++static void
++xnulinux_trace_str(char *buf, size_t len, uint64_t uaddr)
++{
++	size_t done = 0;
++
++	buf[0] = 0;
++	if (uaddr == 0 || copyinstr((user_addr_t)uaddr, buf, len, &done) != 0) {
++		if (done == 0 || done >= len) {
++			buf[done < len ? done : len - 1] = 0;
++		}
++	}
++	buf[len - 1] = 0;
++	for (char *c = buf; *c; c++) {
++		if (*c < 0x20 || *c > 0x7e) {
++			*c = '?';
++		}
++	}
++}
++
++/* which arguments carry a path or a name (-1: none) */
++static void
++xnulinux_trace_strargs(unsigned int code, int *s0, int *s1)
++{
++	*s0 = *s1 = -1;
++	switch (code) {
++	case 5: case 10: case 12: case 14: case 15: case 16: case 33: case 34: case 51: case 56: case 58: case 59:
++	case 61: case 132: case 136: case 137: case 138: case 157: case 159: case 161: case 165: case 188: case 190:
++	case 191: case 200: case 205: case 216: case 220: case 221: case 225: case 226: case 242: case 266: case 267:
++	case 268: case 270: case 274: case 277: case 279: case 280: case 282: case 291: case 292: case 338: case 340:
++	case 341: case 342: case 345: case 348: case 359: case 364: case 380: case 381: case 398: case 425: case 441:
++	case 484: case 526: case 555:
++		*s0 = 0;
++		break;
++	case 9: case 57: case 128: case 227: case 167: case 424:
++		*s0 = 0;
++		*s1 = 1;
++		break;
++	case 234: case 236: case 238:
++		*s0 = 0;
++		*s1 = 1;
++		break;
++	case 240:
++		*s0 = 0;
++		break;
++	case 218: case 244: case 463: case 464: case 466: case 467: case 468: case 469: case 470: case 472: case 473:
++	case 475: case 476: case 524: case 549: case 553: case 554:
++		*s0 = 1;
++		break;
++	case 465: case 488:
++		*s0 = 1;
++		*s1 = 3;
++		break;
++	case 471:
++		*s0 = 1;
++		*s1 = 3;
++		break;
++	case 518:
++		*s0 = 2;
++		break;
++	}
++}
++
++static void
++xnulinux_trace_unix(proc_t p, unsigned int code, const uint64_t *a, int error, const uint64_t *rv)
++{
++	char s0[128], s1[96], oid[64];
++	int i0, i1;
++
++	if (error == EJUSTRETURN || error == ERESTART || !xnulinux_trace_want(p, error != 0)) {
++		return;
++	}
++	xnulinux_trace_strargs(code, &i0, &i1);
++	s0[0] = s1[0] = oid[0] = 0;
++	if (i0 >= 0) {
++		xnulinux_trace_str(s0, sizeof(s0), a[i0]);
++	}
++	if (i1 >= 0) {
++		xnulinux_trace_str(s1, sizeof(s1), a[i1]);
++	}
++	if (code == 202 && a[1] > 0) {          /* sysctl: the numeric name */
++		int name[12] = {};
++		u_int n = (u_int)MIN(a[1], 12);
++		size_t o = 0;
++
++		if (copyin((user_addr_t)a[0], name, n * sizeof(int)) == 0) {
++			for (u_int k = 0; k < n && o + 12 < sizeof(oid); k++) {
++				o += scnprintf(oid + o, sizeof(oid) - o, k ? ".%d" : "%d", name[k]);
++			}
++			if (n == 2 && name[0] == 0 && name[1] == 3 && a[4] != 0) {      /* name2oid: the name it looks up */
++				xnulinux_trace_str(s0, sizeof(s0), a[4]);
++			}
++		}
++	}
++	printf("xnulinux: pid1 %u %s(%llx, %llx, %llx, %llx)%s%s%s%s%s%s%s%s%s = %d [%llx]\n", code,
++	    code < nsysent ? syscallnames[code] : "?", a[0], a[1], a[2], a[3],
++	    s0[0] ? " \"" : "", s0, s0[0] ? "\"" : "", s1[0] ? " \"" : "", s1, s1[0] ? "\"" : "",
++	    oid[0] ? " [" : "", oid, oid[0] ? "]" : "", error, rv[0]);
++}
++
++void
++xnulinux_trace_mach(int call, const uint64_t *a, kern_return_t kr, int returns_port)
++{
++	if (!xnulinux_trace_want(current_proc(), returns_port ? kr == 0 : kr != KERN_SUCCESS)) {
++		return;
++	}
++	printf("xnulinux: pid1 mach %d %s(%llx, %llx, %llx, %llx) = %#x\n", call, mach_syscall_name_table[call],
++	    a[0], a[1], a[2], a[3], kr);
++}
++#endif /* XNULINUX_X86 */
++
+ /*
+  * Function:	unix_syscall
+  *
+@@ -389,6 +543,14 @@ unix_syscall64(x86_saved_state_t *state)
+ #if CONFIG_MACF
+ skip_syscall:
+ #endif /* CONFIG_MACF */
++#if XNULINUX_X86
++	{
++		uint64_t ta[6] = {};
++
++		__nochk_memcpy(ta, vt, MIN(callp->sy_narg, 6) * sizeof(uint64_t));
++		xnulinux_trace_unix(p, syscode, ta, error, (const uint64_t *)&uthread->uu_rval[0]);
++	}
++#endif
+ 
+ #ifdef CONFIG_IOCOUNT_TRACE
+ 	if (uthread->uu_iocount) {
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 20d071c..bf1c34e 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1561,7 +1561,36 @@ int
+ sysctl_handle_opaque(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+     struct sysctl_req *req)
+ {
++#if XNULINUX_X86
++	/*
++	 * Hosted, a Mac's NVRAM may not take what macOS writes when it gives up early (launchd's ignition failure,
++	 * which AppleImage4 receives through security.mac.img4.ignition_failure_blob): print such a blob.
++	 */
++	int error = sysctl_io_opaque(req, arg1, arg2, NULL);
++
++	if (error == 0 && req->newptr != USER_ADDR_NULL && oidp != NULL && oidp->oid_name != NULL &&
++	    strncmp(oidp->oid_name, "ignition", 8) == 0) {
++		const unsigned char *b = arg1;
++		int n = MIN(arg2, 1024);
++
++		printf("xnulinux: sysctl %s set (%d bytes)\n", oidp->oid_name, arg2);
++		for (int o = 0; o < n; o += 32) {
++			char hex[32 * 2 + 1], asc[32 + 1];
++			int k;
++
++			for (k = 0; k < 32 && o + k < n; k++) {
++				snprintf(hex + 2 * k, 3, "%02x", b[o + k]);
++				asc[k] = (b[o + k] >= 0x20 && b[o + k] < 0x7f) ? (char)b[o + k] : '.';
++			}
++			hex[2 * k] = 0;
++			asc[k] = 0;
++			printf("xnulinux:   %04x %s %s\n", o, hex, asc);
++		}
++	}
++	return error;
++#else
+ 	return sysctl_io_opaque(req, arg1, arg2, NULL);
++#endif
+ }
+ 
+ /*
+diff --git a/osfmk/i386/bsd_i386.c b/osfmk/i386/bsd_i386.c
+index b306145..ae99195 100644
+--- a/osfmk/i386/bsd_i386.c
++++ b/osfmk/i386/bsd_i386.c
+@@ -708,6 +708,14 @@ mach_call_munger64(x86_saved_state_t *state)
+ 	retval = mach_call((void *)&args);
+ 
+ skip_machcall:
++#if XNULINUX_X86
++	{
++		extern void xnulinux_trace_mach(int call, const uint64_t *a, kern_return_t kr, int returns_port);
++		uint64_t ta[4] = { args.arg1, args.arg2, args.arg3, args.arg4 };
++
++		xnulinux_trace_mach(call_number, ta, retval, mach_trap_table[call_number].mach_trap_returns_port);
++	}
++#endif
+ 	DEBUG_KPRINT_SYSCALL_MACH("mach_call_munger64: retval=0x%llx\n", retval);
+ 
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,

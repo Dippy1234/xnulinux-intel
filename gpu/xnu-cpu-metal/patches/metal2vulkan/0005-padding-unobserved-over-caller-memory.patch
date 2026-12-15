@@ -1,0 +1,13 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+--- a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+@@ -362,9 +362,6 @@
+             aligned_byte,
+             exported_as,
+         } = descriptor;
+-        if padding_unobserved && matches!(contents, BufferContents::NoCopy { .. }) {
+-            return Err(invalid(CALL, Problem::PaddingUnobservedNoCopy));
+-        }
+         if aligned_byte.is_some() && matches!(contents, BufferContents::NoCopy { .. }) {
+             return Err(invalid(CALL, Problem::AlignedByteNoCopy));
+         }

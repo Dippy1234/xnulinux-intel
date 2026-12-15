@@ -1,0 +1,36 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index aeddc49..0929138 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -446,11 +446,15 @@ linux64_disk_sync(void)
+ 
+ /*
+  * A debugging aid while XNU is brought up hosted: boot-arg xnulinux_threads=N prints every thread's state, wait
+- * event and kernel backtrace (saved frame pointers) N seconds into the boot, for a boot that waits forever.
++ * event, process (pid and name) and kernel backtrace (saved frame pointers) N seconds into the boot, for a boot that
++ * waits forever.
+  */
+ #include <kern/processor.h>
+ #include <kern/thread_call.h>
+ #include <kern/startup.h>
++#include <kern/task.h>
++
++extern char *proc_name_address(void *p);
+ 
+ static thread_call_t xnulinux_threads_call;
+ 
+@@ -479,8 +483,12 @@ xnulinux_dump_threads(__unused thread_call_param_t p0, __unused thread_call_para
+ 				fp = ((uint64_t *)fp)[0];
+ 			}
+ 		}
+-		kprintf("xnulinux: thread %p tid %llu state %#x wait %#llx cont %p %s\n", thread, thread->thread_id,
+-		    thread->state, (unsigned long long)thread->wait_event, thread->continuation, name);
++		task_t task = get_threadtask(thread);
++		void *proc = task ? get_bsdtask_info(task) : NULL;
++
++		kprintf("xnulinux: thread %p tid %llu state %#x wait %#llx cont %p %s pid %d %s\n", thread, thread->thread_id,
++		    thread->state, (unsigned long long)thread->wait_event, thread->continuation, name,
++		    task ? task_pid(task) : -1, proc ? proc_name_address(proc) : "");
+ 		if (n > 0) {
+ 			kprintf("xnulinux:   bt %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n", bt[0], bt[1], bt[2], bt[3],
+ 			    bt[4], bt[5], bt[6], bt[7], bt[8], bt[9]);

@@ -26,6 +26,8 @@ enum xnudrm_op {
 	XNUDRM_UNMAP,		/* client, arg0 = map id */
 	XNUDRM_FENCE_WAIT,	/* client, arg0 = fence id, arg1 = timeout in ns (0: poll) -> status 0, -XNUDRM_ETIME */
 	XNUDRM_FENCE_CLOSE,	/* client, arg0 = fence id */
+	XNUDRM_GUEST_BLOB,	/* client; payload: struct xnudrm_range[], pages of the hosted system -> arg0 = GEM handle, arg1 = resource id */
+	XNUDRM_GUEST_BLOB_HELD,	/* payload: struct xnudrm_range[], a GUEST_BLOB's -> arg0 = 1 while Linux holds the pages */
 };
 
 struct xnudrm_hdr {
@@ -35,8 +37,10 @@ struct xnudrm_hdr {
 	int32_t status;		/* reply: 0 or a negative Linux errno */
 	uint64_t arg0, arg1;
 	uint32_t payload_len;
-	uint32_t pad;
+	uint32_t flags;		/* MAP's reply: XNUDRM_MAP_CACHED; else 0 */
 };
+/* Linux maps these pages as ordinary cached memory, so the hosted system may too; without it they are mapped uncached. */
+#define XNUDRM_MAP_CACHED 1u
 
 /* A physically contiguous piece of a mapping, in order. */
 struct xnudrm_range {

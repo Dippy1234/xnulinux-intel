@@ -1,0 +1,458 @@
+diff --git a/osfmk/conf/files.x86_64 b/osfmk/conf/files.x86_64
+--- a/osfmk/conf/files.x86_64
++++ b/osfmk/conf/files.x86_64
+@@ -63,6 +63,7 @@ osfmk/i386/phys.c		standard
+ osfmk/i386/rtclock.c		standard
+ osfmk/i386/rtclock_native.c	standard
+ osfmk/i386/trap.c		standard
++osfmk/i386/sse_align.c		standard
+ osfmk/i386/trap_native.c	standard
+ osfmk/i386/user_ldt.c		standard
+ osfmk/i386/Diagnostics.c	standard
+diff --git a/osfmk/i386/sse_align.c b/osfmk/i386/sse_align.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/i386/sse_align.c
+@@ -0,0 +1,103 @@
++/*
++ * A general protection fault of a 64-bit program for a 16-byte SSE operand at a misaligned address: the kernel does the
++ * instruction in the program's place (XNULINUX_X86; see sse_align.h). Boot argument xnulinux_sse=0: off.
++ */
++#if XNULINUX_X86
++#include <mach/mach_types.h>
++#include <kern/thread.h>
++#include <kern/startup.h>
++#include <i386/fpu.h>
++#include <i386/proc_reg.h>
++#include <i386/machine_routines.h>
++#include <i386/thread.h>
++#include <i386/sse_align.h>
++#include <machine/atomic.h>
++
++extern int proc_selfpid(void);
++extern void fp_load(thread_t thr_act);
++
++boolean_t xnulinux_sse_misaligned(x86_saved_state64_t *regs);
++
++static TUNABLE(int, xnulinux_sse, "xnulinux_sse", 1);
++static _Atomic uint64_t sse_done;
++static _Atomic uint32_t sse_refused;
++
++#define MXCSR_MASKS     0x1f80u
++#define MXCSR_FLAGS     0x003fu
++
++/* TRUE: done, regs are those after the instruction. FALSE: not this kind of fault, or not possible: nothing has changed. */
++boolean_t
++xnulinux_sse_misaligned(x86_saved_state64_t *regs)
++{
++	thread_t thread = current_thread();
++	struct x86_fx_thread_state *ifps;
++	uint64_t gpr[16] = {
++		regs->rax, regs->rcx, regs->rdx, regs->rbx, regs->isf.rsp, regs->rbp, regs->rsi, regs->rdi,
++		regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13, regs->r14, regs->r15,
++	};
++	uint64_t rip = regs->isf.rip, n;
++	uint8_t code[15];
++	unsigned have = sizeof(code), room = PAGE_SIZE - (unsigned)(rip & PAGE_MASK);
++	struct sse_insn in;
++	struct sse_image live;
++	sse_reg mem;
++	uint32_t mxcsr, masked;
++	boolean_t intr;
++	int done = 0;
++
++	if (!xnulinux_sse) {
++		return FALSE;
++	}
++	if (copyin(rip, code, have) != 0) {
++		/* the next page need not be there */
++		if (room >= have || copyin(rip, code, room) != 0) {
++			return FALSE;
++		}
++		have = room;
++	}
++	if (!sse_insn_decode(code, have, rip, gpr, &in) || (in.addr & 15) == 0) {
++		return FALSE;
++	}
++	if (!in.store && copyin(in.addr, &mem, sizeof(mem)) != 0) {
++		return FALSE;
++	}
++
++	/* from here the registers are this thread's only while nothing else can run */
++	intr = ml_set_interrupts_enabled(FALSE);
++	ifps = THREAD_TO_PCB(thread)->ifps;
++	if (ifps == NULL) {
++		ml_set_interrupts_enabled(intr);
++		return FALSE;
++	}
++	clear_ts();
++	if (ifps->fp_valid) {
++		fp_load(thread);        /* it was switched out since the fault */
++	}
++	__asm__ volatile ("fxsave64 %0" : "=m" (live));
++	if ((live.mxcsr & MXCSR_MASKS) == MXCSR_MASKS) {        /* else the kernel could get the program's SSE exception */
++		done = sse_insn_run(&in, &live, &mem);
++		__asm__ volatile ("stmxcsr %0" : "=m" (mxcsr));
++		masked = mxcsr & MXCSR_FLAGS;
++		live.mxcsr |= masked;
++		__asm__ volatile ("fxrstor64 %0" : : "m" (live));
++	}
++	ml_set_interrupts_enabled(intr);
++
++	if (done && in.store && copyout(&mem, in.addr, sizeof(mem)) != 0) {
++		return FALSE;
++	}
++	if (!done) {
++		if (os_atomic_inc(&sse_refused, relaxed) <= 20) {
++			printf("xnulinux: misaligned SSE operand, not done: map %u prefix %u op 0x%02x, pid %d at 0x%llx\n",
++			    in.map, in.prefix, in.op, proc_selfpid(), rip);
++		}
++		return FALSE;
++	}
++	regs->isf.rip = rip + in.length;
++	n = os_atomic_inc(&sse_done, relaxed);
++	if ((n & (n - 1)) == 0) {
++		printf("xnulinux: %llu misaligned SSE operands so far, now pid %d at 0x%llx\n", n, proc_selfpid(), rip);
++	}
++	return TRUE;
++}
++#endif /* XNULINUX_X86 */
+diff --git a/osfmk/i386/sse_align.h b/osfmk/i386/sse_align.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/i386/sse_align.h
+@@ -0,0 +1,311 @@
++/*
++ * 16-byte SSE operands at addresses that are not a multiple of 16 (XNULINUX_X86).
++ *
++ * macOS 27's x86_64 code only runs under Rosetta on Apple's machines. Some of it (VectorKit's md::MercatorCameraContext)
++ * uses movapd on data that is not aligned: an Intel processor answers with a general protection fault and the program
++ * ends. The kernel does such an instruction in the program's place (sse_align.c).
++ *
++ * This part has no kernel in it: it takes the instruction apart and does it on an fxsave image. tests: xnulinux,
++ * x86/test/sse_align.
++ */
++#ifndef _I386_SSE_ALIGN_H_
++#define _I386_SSE_ALIGN_H_
++
++#include <stdint.h>
++
++enum sse_prefix { SSE_NP, SSE_66, SSE_F3, SSE_F2 };
++
++struct sse_insn {
++	uint64_t addr;          /* of the operand in memory */
++	uint8_t length;
++	uint8_t map;            /* 1: 0f, 2: 0f 38, 3: 0f 3a */
++	uint8_t prefix;         /* enum sse_prefix */
++	uint8_t op, reg, imm;
++	uint8_t store;
++};
++
++typedef union {
++	uint8_t b[16];
++	uint16_t w[8];
++	uint32_t d[4];
++	uint64_t q[2];
++} __attribute__((aligned(16))) sse_reg;
++
++/* What fxsave stores: the registers are at 160. */
++struct sse_image {
++	uint8_t head[24];
++	uint32_t mxcsr;
++	uint8_t x87[132];
++	sse_reg xmm[16];
++	uint8_t rest[96];
++} __attribute__((aligned(16)));
++
++/*
++ * Takes apart the instruction in code[0..n), whose address is rip, with the registers in gpr (in the processor's
++ * numbering). 1: an SSE instruction with a 16-byte operand in memory, or one that has the look of it (sse_insn_run knows).
++ */
++static int
++sse_insn_decode(const uint8_t *code, unsigned n, uint64_t rip, const uint64_t gpr[16], struct sse_insn *in)
++{
++	unsigned p = 0, rex = 0, mod, rm, base;
++	int rep = 0, size = 0;
++	uint64_t a = 0;
++
++	for (;; p++) {
++		if (p >= n) {
++			return 0;
++		}
++		if (code[p] == 0x66) {
++			size = 1;
++		} else if (code[p] == 0xf2 || code[p] == 0xf3) {
++			rep = code[p];
++		} else if (code[p] != 0x2e && code[p] != 0x3e && code[p] != 0x26 && code[p] != 0x36) {
++			break;
++		}
++	}
++	if ((code[p] & 0xf0) == 0x40) {
++		rex = code[p++];
++	}
++	if (p + 3 > n || code[p++] != 0x0f) {
++		return 0;
++	}
++	in->map = 1;
++	if (code[p] == 0x38 || code[p] == 0x3a) {
++		in->map = code[p++] == 0x38 ? 2 : 3;
++	}
++	if (p + 2 > n) {
++		return 0;
++	}
++	in->prefix = rep == 0xf2 ? SSE_F2 : rep == 0xf3 ? SSE_F3 : size ? SSE_66 : SSE_NP;
++	in->op = code[p++];
++	mod = code[p] >> 6;
++	in->reg = (uint8_t)((code[p] >> 3 & 7) | (rex & 4) << 1);
++	rm = code[p++] & 7;
++	if (mod == 3) {
++		return 0;
++	}
++	if (rm == 4) {
++		unsigned sib, index;
++
++		if (p >= n) {
++			return 0;
++		}
++		sib = code[p++];
++		index = (sib >> 3 & 7) | (rex & 2) << 2;
++		base = sib & 7;
++		if (index != 4) {
++			a = gpr[index] << (sib >> 6);
++		}
++	} else {
++		base = rm;
++	}
++	if (mod == 0 && base == 5) {
++		int32_t d;
++
++		if (p + 4 > n) {
++			return 0;
++		}
++		__builtin_memcpy(&d, code + p, 4);
++		p += 4;
++		a += (uint64_t)(int64_t)d;
++		base = rm == 5 ? 16 : 17;       /* 16: from the next instruction, 17: none */
++	} else {
++		a += gpr[base | (rex & 1) << 3];
++		if (mod == 1) {
++			if (p >= n) {
++				return 0;
++			}
++			a += (uint64_t)(int64_t)(int8_t)code[p++];
++		} else if (mod == 2) {
++			int32_t d;
++
++			if (p + 4 > n) {
++				return 0;
++			}
++			__builtin_memcpy(&d, code + p, 4);
++			p += 4;
++			a += (uint64_t)(int64_t)d;
++		}
++	}
++	in->imm = 0;
++	if (in->map == 3 || (in->map == 1 && (in->op == 0x70 || in->op == 0xc2 || in->op == 0xc6))) {
++		if (p >= n) {
++			return 0;
++		}
++		in->imm = code[p++];
++	}
++	in->length = (uint8_t)p;
++	in->addr = base == 16 ? a + rip + p : a;
++	in->store = in->map == 1 && (((in->op == 0x29 || in->op == 0x2b) && in->prefix <= SSE_66) ||
++	    ((in->op == 0x7f || in->op == 0xe7) && in->prefix == SSE_66));
++	return 1;
++}
++
++#define SSE_DO(insn) \
++	__asm__ volatile ("movaps %0, %%xmm0\n\t" insn " %1, %%xmm0\n\tmovaps %%xmm0, %0" : "+m" (*r) : "m" (*mem))
++#define SSE_CASE(pfx, opcode, insn)     case (pfx) << 8 | (opcode): SSE_DO(insn); return 1;
++#define SSE_PS_PD(opcode, insn)         SSE_CASE(SSE_NP, opcode, insn "ps") SSE_CASE(SSE_66, opcode, insn "pd")
++#define SSE_IMM(n, insn)                case n: SSE_DO(insn " $" #n ","); break;
++#define SSE_IMM8(insn) \
++	SSE_IMM(0, insn) SSE_IMM(1, insn) SSE_IMM(2, insn) SSE_IMM(3, insn) \
++	SSE_IMM(4, insn) SSE_IMM(5, insn) SSE_IMM(6, insn) SSE_IMM(7, insn)
++#define SSE_IMM16(insn) \
++	SSE_IMM8(insn) SSE_IMM(8, insn) SSE_IMM(9, insn) SSE_IMM(10, insn) SSE_IMM(11, insn) \
++	SSE_IMM(12, insn) SSE_IMM(13, insn) SSE_IMM(14, insn) SSE_IMM(15, insn)
++
++/*
++ * Does the instruction on the image, with the 16 bytes at its address in *mem (a store writes them there). Uses xmm0 and
++ * the MXCSR of the processor. 0: not one of those known here, nothing was done.
++ */
++static int
++sse_insn_run(const struct sse_insn *in, struct sse_image *fx, sse_reg *mem)
++{
++	sse_reg *r = &fx->xmm[in->reg], old = *r;
++	const sse_reg mask = fx->xmm[0];
++	unsigned key = (unsigned)in->prefix << 8 | in->op, imm = in->imm, i;
++
++	if (in->store) {
++		*mem = *r;
++		return 1;
++	}
++	if (in->map == 1) {
++		switch (key) {
++		case SSE_NP << 8 | 0x28:
++		case SSE_66 << 8 | 0x28:
++		case SSE_66 << 8 | 0x6f:
++			*r = *mem;
++			return 1;
++		case SSE_66 << 8 | 0x70:
++			for (i = 0; i < 4; i++) {
++				r->d[i] = mem->d[imm >> 2 * i & 3];
++			}
++			return 1;
++		case SSE_F3 << 8 | 0x70:
++			r->q[0] = mem->q[0];
++			for (i = 0; i < 4; i++) {
++				r->w[4 + i] = mem->w[4 + (imm >> 2 * i & 3)];
++			}
++			return 1;
++		case SSE_F2 << 8 | 0x70:
++			r->q[1] = mem->q[1];
++			for (i = 0; i < 4; i++) {
++				r->w[i] = mem->w[imm >> 2 * i & 3];
++			}
++			return 1;
++		case SSE_NP << 8 | 0xc6:
++			r->d[0] = old.d[imm & 3];
++			r->d[1] = old.d[imm >> 2 & 3];
++			r->d[2] = mem->d[imm >> 4 & 3];
++			r->d[3] = mem->d[imm >> 6 & 3];
++			return 1;
++		case SSE_66 << 8 | 0xc6:
++			r->q[0] = old.q[imm & 1];
++			r->q[1] = mem->q[imm >> 1 & 1];
++			return 1;
++		case SSE_NP << 8 | 0xc2:
++			switch (imm & 7) { SSE_IMM8("cmpps") }
++			return 1;
++		case SSE_66 << 8 | 0xc2:
++			switch (imm & 7) { SSE_IMM8("cmppd") }
++			return 1;
++		SSE_PS_PD(0x14, "unpckl") SSE_PS_PD(0x15, "unpckh") SSE_PS_PD(0x51, "sqrt")
++		SSE_CASE(SSE_NP, 0x52, "rsqrtps") SSE_CASE(SSE_NP, 0x53, "rcpps")
++		SSE_PS_PD(0x54, "and") SSE_PS_PD(0x55, "andn") SSE_PS_PD(0x56, "or") SSE_PS_PD(0x57, "xor")
++		SSE_PS_PD(0x58, "add") SSE_PS_PD(0x59, "mul") SSE_PS_PD(0x5c, "sub") SSE_PS_PD(0x5d, "min")
++		SSE_PS_PD(0x5e, "div") SSE_PS_PD(0x5f, "max")
++		SSE_CASE(SSE_F3, 0x12, "movsldup") SSE_CASE(SSE_F3, 0x16, "movshdup")
++		SSE_CASE(SSE_66, 0x5a, "cvtpd2ps") SSE_CASE(SSE_NP, 0x5b, "cvtdq2ps") SSE_CASE(SSE_66, 0x5b, "cvtps2dq")
++		SSE_CASE(SSE_F3, 0x5b, "cvttps2dq") SSE_CASE(SSE_66, 0xe6, "cvttpd2dq") SSE_CASE(SSE_F2, 0xe6, "cvtpd2dq")
++		SSE_CASE(SSE_66, 0x7c, "haddpd") SSE_CASE(SSE_F2, 0x7c, "haddps")
++		SSE_CASE(SSE_66, 0x7d, "hsubpd") SSE_CASE(SSE_F2, 0x7d, "hsubps")
++		SSE_CASE(SSE_66, 0xd0, "addsubpd") SSE_CASE(SSE_F2, 0xd0, "addsubps")
++		SSE_CASE(SSE_66, 0x60, "punpcklbw") SSE_CASE(SSE_66, 0x61, "punpcklwd") SSE_CASE(SSE_66, 0x62, "punpckldq")
++		SSE_CASE(SSE_66, 0x63, "packsswb") SSE_CASE(SSE_66, 0x64, "pcmpgtb") SSE_CASE(SSE_66, 0x65, "pcmpgtw")
++		SSE_CASE(SSE_66, 0x66, "pcmpgtd") SSE_CASE(SSE_66, 0x67, "packuswb") SSE_CASE(SSE_66, 0x68, "punpckhbw")
++		SSE_CASE(SSE_66, 0x69, "punpckhwd") SSE_CASE(SSE_66, 0x6a, "punpckhdq") SSE_CASE(SSE_66, 0x6b, "packssdw")
++		SSE_CASE(SSE_66, 0x6c, "punpcklqdq") SSE_CASE(SSE_66, 0x6d, "punpckhqdq")
++		SSE_CASE(SSE_66, 0x74, "pcmpeqb") SSE_CASE(SSE_66, 0x75, "pcmpeqw") SSE_CASE(SSE_66, 0x76, "pcmpeqd")
++		SSE_CASE(SSE_66, 0xd1, "psrlw") SSE_CASE(SSE_66, 0xd2, "psrld") SSE_CASE(SSE_66, 0xd3, "psrlq")
++		SSE_CASE(SSE_66, 0xd4, "paddq") SSE_CASE(SSE_66, 0xd5, "pmullw") SSE_CASE(SSE_66, 0xd8, "psubusb")
++		SSE_CASE(SSE_66, 0xd9, "psubusw") SSE_CASE(SSE_66, 0xda, "pminub") SSE_CASE(SSE_66, 0xdb, "pand")
++		SSE_CASE(SSE_66, 0xdc, "paddusb") SSE_CASE(SSE_66, 0xdd, "paddusw") SSE_CASE(SSE_66, 0xde, "pmaxub")
++		SSE_CASE(SSE_66, 0xdf, "pandn") SSE_CASE(SSE_66, 0xe0, "pavgb") SSE_CASE(SSE_66, 0xe1, "psraw")
++		SSE_CASE(SSE_66, 0xe2, "psrad") SSE_CASE(SSE_66, 0xe3, "pavgw") SSE_CASE(SSE_66, 0xe4, "pmulhuw")
++		SSE_CASE(SSE_66, 0xe5, "pmulhw") SSE_CASE(SSE_66, 0xe8, "psubsb") SSE_CASE(SSE_66, 0xe9, "psubsw")
++		SSE_CASE(SSE_66, 0xea, "pminsw") SSE_CASE(SSE_66, 0xeb, "por") SSE_CASE(SSE_66, 0xec, "paddsb")
++		SSE_CASE(SSE_66, 0xed, "paddsw") SSE_CASE(SSE_66, 0xee, "pmaxsw") SSE_CASE(SSE_66, 0xef, "pxor")
++		SSE_CASE(SSE_66, 0xf1, "psllw") SSE_CASE(SSE_66, 0xf2, "pslld") SSE_CASE(SSE_66, 0xf3, "psllq")
++		SSE_CASE(SSE_66, 0xf4, "pmuludq") SSE_CASE(SSE_66, 0xf5, "pmaddwd") SSE_CASE(SSE_66, 0xf6, "psadbw")
++		SSE_CASE(SSE_66, 0xf8, "psubb") SSE_CASE(SSE_66, 0xf9, "psubw") SSE_CASE(SSE_66, 0xfa, "psubd")
++		SSE_CASE(SSE_66, 0xfb, "psubq") SSE_CASE(SSE_66, 0xfc, "paddb") SSE_CASE(SSE_66, 0xfd, "paddw")
++		SSE_CASE(SSE_66, 0xfe, "paddd")
++		}
++	} else if (in->map == 2 && in->prefix == SSE_66) {
++		switch (key) {
++		case SSE_66 << 8 | 0x2a:
++			*r = *mem;
++			return 1;
++		case SSE_66 << 8 | 0x10:
++			for (i = 0; i < 16; i++) {
++				r->b[i] = mask.b[i] & 0x80 ? mem->b[i] : old.b[i];
++			}
++			return 1;
++		case SSE_66 << 8 | 0x14:
++			for (i = 0; i < 4; i++) {
++				old.d[i] = mask.d[i] >> 31 ? mem->d[i] : old.d[i];
++			}
++			*r = old;
++			return 1;
++		case SSE_66 << 8 | 0x15:
++			for (i = 0; i < 2; i++) {
++				old.q[i] = mask.q[i] >> 63 ? mem->q[i] : old.q[i];
++			}
++			*r = old;
++			return 1;
++		SSE_CASE(SSE_66, 0x00, "pshufb") SSE_CASE(SSE_66, 0x01, "phaddw") SSE_CASE(SSE_66, 0x02, "phaddd")
++		SSE_CASE(SSE_66, 0x03, "phaddsw") SSE_CASE(SSE_66, 0x04, "pmaddubsw") SSE_CASE(SSE_66, 0x05, "phsubw")
++		SSE_CASE(SSE_66, 0x06, "phsubd") SSE_CASE(SSE_66, 0x07, "phsubsw") SSE_CASE(SSE_66, 0x08, "psignb")
++		SSE_CASE(SSE_66, 0x09, "psignw") SSE_CASE(SSE_66, 0x0a, "psignd") SSE_CASE(SSE_66, 0x0b, "pmulhrsw")
++		SSE_CASE(SSE_66, 0x1c, "pabsb") SSE_CASE(SSE_66, 0x1d, "pabsw") SSE_CASE(SSE_66, 0x1e, "pabsd")
++		SSE_CASE(SSE_66, 0x28, "pmuldq") SSE_CASE(SSE_66, 0x29, "pcmpeqq") SSE_CASE(SSE_66, 0x2b, "packusdw")
++		SSE_CASE(SSE_66, 0x37, "pcmpgtq") SSE_CASE(SSE_66, 0x38, "pminsb") SSE_CASE(SSE_66, 0x39, "pminsd")
++		SSE_CASE(SSE_66, 0x3a, "pminuw") SSE_CASE(SSE_66, 0x3b, "pminud") SSE_CASE(SSE_66, 0x3c, "pmaxsb")
++		SSE_CASE(SSE_66, 0x3d, "pmaxsd") SSE_CASE(SSE_66, 0x3e, "pmaxuw") SSE_CASE(SSE_66, 0x3f, "pmaxud")
++		SSE_CASE(SSE_66, 0x40, "pmulld") SSE_CASE(SSE_66, 0x41, "phminposuw")
++		}
++	} else if (in->map == 3 && in->prefix == SSE_66) {
++		switch (in->op) {
++		case 0x08:
++			switch (imm & 15) { SSE_IMM16("roundps") }
++			return 1;
++		case 0x09:
++			switch (imm & 15) { SSE_IMM16("roundpd") }
++			return 1;
++		case 0x0c:
++			for (i = 0; i < 4; i++) {
++				r->d[i] = imm >> i & 1 ? mem->d[i] : old.d[i];
++			}
++			return 1;
++		case 0x0d:
++			for (i = 0; i < 2; i++) {
++				r->q[i] = imm >> i & 1 ? mem->q[i] : old.q[i];
++			}
++			return 1;
++		case 0x0e:
++			for (i = 0; i < 8; i++) {
++				r->w[i] = imm >> i & 1 ? mem->w[i] : old.w[i];
++			}
++			return 1;
++		case 0x0f:
++			for (i = 0; i < 16; i++) {
++				unsigned from = i + imm;
++
++				r->b[i] = from < 16 ? mem->b[from] : from < 32 ? old.b[from - 16] : 0;
++			}
++			return 1;
++		}
++	}
++	return 0;
++}
++
++#endif /* _I386_SSE_ALIGN_H_ */
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -1070,6 +1070,7 @@ uint32_t fsigns, fsigcs;
+ #endif
+ 
+ #if XNULINUX_X86
++extern boolean_t xnulinux_sse_misaligned(x86_saved_state64_t *regs);    /* sse_align.c */
+ /*
+  * Hosted bring-up (with boot-arg xnulinux_trace): a user exception that becomes a signal, printed with the process,
+  * the trap, the faulting address, the registers that locate it and the top of the user stack (after a jump to 0,
+@@ -1334,6 +1335,11 @@ user_trap(
+ 		 * EXC_BAD_INSTRUCTION which is more accurate. We just can't
+ 		 * win!
+ 		 */
++#if XNULINUX_X86
++		if (err == 0 && is_saved_state64(saved_state) && xnulinux_sse_misaligned(saved_state64(saved_state))) {
++			break;
++		}
++#endif
+ 		exc = EXC_BAD_ACCESS;
+ 		code = EXC_I386_GPFLT;
+ 		subcode = err;

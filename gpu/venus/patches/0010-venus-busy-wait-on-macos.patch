@@ -10,10 +10,15 @@ two round trips of an uncached vkCreateBuffer took 20 ms (0.11 ms with this patc
 runnable in swtch_pri for an eighth of its time while a window moved.
 
 On macOS the wait before the first sleep is now a spin on the clock: VN_BUSY_WAIT_US microseconds (25 by default)
-where 15 yields were, 16 times that where 255 were; 0 gives the yields back. The sleeps after it are unchanged.
+where 15 yields were, 16 times that where 255 were; 0 gives the yields back.
 
---- a/src/virtio/vulkan/vn_common.c	2026-11-26 13:27:47
-+++ b/src/virtio/vulkan/vn_common.c	2026-11-26 13:27:47
+A wait for the GPU is milliseconds, and the thread that waits for it must not spin all along: it took a fifth of a core
+from WindowServer. The sleeps that follow the spin are the usual ones only after 50 ms: macOS sleeps two to four times as
+long as asked (160 us: 560 us in a test machine), so those added up to a millisecond to each frame. Until then they are
+50 us: 49 ms of CPU a frame became 41 ms with as many frames.
+
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
 @@ -11,6 +11,9 @@
  #include "vn_common.h"
  
@@ -24,7 +29,21 @@ where 15 yields were, 16 times that where 255 were; 0 gives the yields back. The
  
  #include "util/log.h"
  #include "util/os_misc.h"
-@@ -251,6 +254,41 @@
+@@ -242,6 +245,13 @@
+    };
+ }
+ 
++#ifdef __APPLE__
++#ifndef VN_SHORT_SLEEP_US
++#define VN_SHORT_SLEEP_US 50
++#endif
++#define VN_SHORT_SLEEPS_US 50000 /* for how long */
++#endif
++
+ void
+ vn_relax(struct vn_relax_state *state)
+ {
+@@ -251,6 +261,51 @@
     const uint32_t abort_order = state->profile.abort_order;
  
     uint32_t *iter = &state->iter;
@@ -33,10 +52,12 @@ where 15 yields were, 16 times that where 255 were; 0 gives the yields back. The
 +    * priority until the other runnable threads have run, which on a busy
 +    * system is milliseconds for a reply that takes microseconds. Wait with
 +    * the CPU instead, for a time that covers a renderer round trip
-+    * (VN_BUSY_WAIT_US, 0 for the yields), then sleep as elsewhere.
++    * (VN_BUSY_WAIT_US, 0 for the yields), then in short sleeps for the length
++    * of a frame's work (a sleep here lasts two to four times what is asked,
++    * so the usual ones add up to a millisecond to it), then as elsewhere.
 +    */
-+   if (*iter == 0) {
-+      static uint64_t ticks_per_us;
++   static uint64_t ticks_per_us;
++   if (*iter == 0 && !state->busy_end) {
 +      static int busy_us = -1;
 +      if (busy_us < 0) {
 +         mach_timebase_info_data_t tb;
@@ -52,11 +73,19 @@ where 15 yields were, 16 times that where 255 were; 0 gives the yields back. The
 +                 : 0;
 +   }
 +   if (state->busy_end) {
-+      if (mach_absolute_time() < state->busy_end) {
-+#if defined(__aarch64__)   /* the hint for a spin; nothing elsewhere */
++      const uint64_t now = mach_absolute_time();
++      if (now < state->busy_end) {
++#if defined(__aarch64__)   /* the hint for a spin */
 +         for (int i = 0; i < 8; i++)
 +            __asm__ volatile("yield");
++#else
++         for (int i = 0; i < 8; i++)
++            __asm__ volatile("pause");
 +#endif
++         return;
++      }
++      if (now < state->busy_end + VN_SHORT_SLEEPS_US * ticks_per_us) {
++         os_time_sleep(VN_SHORT_SLEEP_US);
 +         return;
 +      }
 +      state->busy_end = 0;
@@ -66,8 +95,8 @@ where 15 yields were, 16 times that where 255 were; 0 gives the yields back. The
     (*iter)++;
     if (*iter < (1 << busy_wait_order)) {
        thrd_yield();
---- a/src/virtio/vulkan/vn_common.h	2026-11-26 13:27:47
-+++ b/src/virtio/vulkan/vn_common.h	2026-11-26 13:27:47
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
 @@ -275,6 +275,9 @@
     const struct vn_relax_profile profile;
     const char *reason_str;

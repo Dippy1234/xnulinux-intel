@@ -11,6 +11,9 @@
  * (XNU_HOSTCALL_XLATE), so the foreign kernel can map the same pages. Pages nothing else holds in place (shared memory,
  * not a driver's buffer) it pins first (XNU_HOSTCALL_PIN), until XNU_HOSTCALL_UNPIN or its close; a device mapping
  * (VM_IO, VM_PFNMAP) has no pages to pin and is refused with -EOPNOTSUPP.
+ *
+ * The other way round, XNU_HOSTCALL_FOREIGN gives the service a dma-buf of the foreign kernel's own pages, for the GPU
+ * driver to import (fki_foreign.c); XNU_HOSTCALL_FOREIGN_HELD says whether Linux still holds them.
  */
 #include "fki.h"
 #include "fki_internal.h"
@@ -40,6 +43,12 @@ struct xnu_hostcall_range {
 };
 #define XNU_HOSTCALL_PIN _IOW('X', 2, struct xnu_hostcall_range)
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
+struct xnu_hostcall_foreign {
+	__u64 ranges;			/* user pointer: { __u64 pa, len; } each, 4 KiB aligned, in the dma-buf's order */
+	__u64 count;
+};
+#define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)		/* -> a dma-buf's descriptor */
+#define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)	/* -> 1 while Linux holds the pages */
 #define HC_PIN_MAX ((1UL << 30) >> PAGE_SHIFT)
 
 struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
@@ -133,6 +142,20 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
 	return c.result;
 }
 EXPORT_SYMBOL(fki_hostcall);
+
+/* The same from an ordinary thread of Linux's, for a foreign kernel that does not wait in fki_enter() for the reply */
+long fki_hostcall_thread(const void *req, unsigned long len, void *reply, unsigned long max)
+{
+	struct hc_call c = { req, len, reply, max, -EIO };
+
+	preempt_disable();
+	local_irq_disable();		/* as hc_call_body() is entered and left */
+	hc_call_body(&c);
+	local_irq_enable();
+	preempt_enable();
+	return c.result;
+}
+EXPORT_SYMBOL(fki_hostcall_thread);
 
 /* The service: read() the next request, prefixed with its 8-byte sequence number. */
 static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
@@ -357,6 +380,15 @@ static long hc_pin(struct hc_file *hf, unsigned int cmd, struct xnu_hostcall_ran
 
 static long hc_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
+#ifdef CONFIG_X86_64	/* fki_foreign.c */
+	if (cmd == XNU_HOSTCALL_FOREIGN || cmd == XNU_HOSTCALL_FOREIGN_HELD) {
+		struct xnu_hostcall_foreign a;
+
+		if (copy_from_user(&a, (void __user *)arg, sizeof(a)))
+			return -EFAULT;
+		return cmd == XNU_HOSTCALL_FOREIGN ? fki_foreign_lend(a.ranges, a.count) : fki_foreign_held(a.ranges, a.count);
+	}
+#endif
 	if (cmd == XNU_HOSTCALL_XLATE)
 		return hc_xlate((struct xnu_hostcall_xlate __user *)arg);
 	if (cmd == XNU_HOSTCALL_PIN || cmd == XNU_HOSTCALL_UNPIN)

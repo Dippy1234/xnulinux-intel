@@ -1,0 +1,60 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -481,6 +481,56 @@
+ }
+ 
+ /*
++ * The Ethernet link to Linux (fki's netdev xnu0), for XnuEthernet: one frame out, the next frame in. Their buffers are
++ * the host's, mapped in both worlds.
++ */
++static LCK_GRP_DECLARE(xnulinux_net_grp, "xnulinux_net");
++static LCK_MTX_DECLARE(xnulinux_net_tx_lock, &xnulinux_net_grp);
++static LCK_MTX_DECLARE(xnulinux_net_rx_lock, &xnulinux_net_grp);
++
++long linux64_net_send(const void *frame, unsigned long length);
++long linux64_net_recv(void *buffer, unsigned long size);
++
++long
++linux64_net_send(const void *frame, unsigned long length)
++{
++	long long r;
++
++	if (xnulinux_host == NULL || xnulinux_host->version < 11 || xnulinux_host->net_send == NULL) {
++		return -19;	/* -ENODEV */
++	}
++	if (length > xnulinux_host->net_size) {
++		return -90;	/* -EMSGSIZE */
++	}
++	lck_mtx_lock(&xnulinux_net_tx_lock);
++	memcpy(xnulinux_host->net_tx, frame, length);
++	r = xnulinux_host->net_send(length);
++	lck_mtx_unlock(&xnulinux_net_tx_lock);
++	return (long)r;
++}
++
++long
++linux64_net_recv(void *buffer, unsigned long size)
++{
++	long long r;
++
++	if (xnulinux_host == NULL || xnulinux_host->version < 11 || xnulinux_host->net_recv == NULL) {
++		return -19;	/* -ENODEV */
++	}
++	lck_mtx_lock(&xnulinux_net_rx_lock);
++	r = xnulinux_host->net_recv();
++	if (r > 0) {
++		if ((unsigned long)r <= size) {
++			memcpy(buffer, xnulinux_host->net_rx, (size_t)r);
++		} else {
++			r = -90;
++		}
++	}
++	lck_mtx_unlock(&xnulinux_net_rx_lock);
++	return (long)r;
++}
++
++/*
+  * A debugging aid while XNU is brought up hosted: boot-arg xnulinux_threads=N prints every thread's state, wait
+  * event, process (pid and name), kernel backtrace (saved frame pointers) and, for a user thread, user backtrace N seconds
+  * into the boot, for a boot that waits forever.

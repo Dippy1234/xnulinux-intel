@@ -1,0 +1,189 @@
+diff --git a/osfmk/i386/mp_desc.c b/osfmk/i386/mp_desc.c
+index c31fb7b..1b80ca5 100644
+--- a/osfmk/i386/mp_desc.c
++++ b/osfmk/i386/mp_desc.c
+@@ -535,6 +535,8 @@ cpu_desc_load(cpu_data_t *cdp)
+ 	if (xnulinux_host != NULL) {
+ 		/* hosted: Linux's GDT, TSS and LDT stay loaded; the IDT is XNU's and the host's (above) */
+ 		hosted_idt_load(cdp);
++		/* where the host and XNU's user-mode entries (idt64.s) find this GS base */
++		*(volatile uint64_t *)XNULINUX_X86_WIN_KERNEL_GS = (uintptr_t) cdp;
+ 		return;
+ 	}
+ #endif
+@@ -575,7 +577,11 @@ cpu_syscall_init(cpu_data_t *cdp)
+ #pragma unused(cdp)
+ #if XNULINUX_X86
+ 	if (xnulinux_host != NULL) {
+-		/* hosted: SYSENTER, STAR, FMASK and EFER stay Linux's; SYSCALL's entry goes through the world switch */
++		/*
++		 * hosted: SYSENTER, STAR, FMASK and EFER stay Linux's (STAR has the same selectors, FMASK clears what XNU's
++		 * does and more); LSTAR is swapped with each world by the host
++		 */
++		xnulinux_host->set_syscall(DBLMAP((uintptr_t) hi64_syscall));
+ 		return;
+ 	}
+ #endif
+diff --git a/osfmk/x86_64/idt64.s b/osfmk/x86_64/idt64.s
+index f96a481..a55623a 100644
+--- a/osfmk/x86_64/idt64.s
++++ b/osfmk/x86_64/idt64.s
+@@ -38,6 +38,33 @@
+ #include <i386/proc_reg.h>
+ #include <mach/exception_types.h>
+ 
++#if XNULINUX_X86
++#include <xnulinux_x86/xnulinux_x86_host.h>
++/*
++ * Hosted by Linux (docs/x86_64-boot.md): while XNU's user code runs, KERNEL_GS_BASE holds Linux's per-CPU base, not
++ * cpu_data, so that Linux's NMI and #MC entries and the host's interrupt gates find theirs when they swapgs from user
++ * mode. An entry from user mode sets XNU's GS base after its swapgs; an exit to user mode puts Linux's in the GS base
++ * for its swapgs to move to KERNEL_GS_BASE. Through the world switch's window, which every CR3 of XNU's maps: every
++ * register and the flags are kept, and the entry's fixup changes nothing when cpu_data was in KERNEL_GS_BASE already
++ * (hi64_syscall's second swapgs). A kernel built with XNULINUX_X86 runs user code only hosted.
++ */
++#define SWAPGS_FROM_USER \
++	swapgs ; \
++	movabsq	%rax, XNULINUX_X86_WIN_SCRATCH ; \
++	movabsq	XNULINUX_X86_WIN_KERNEL_GS, %rax ; \
++	wrgsbase %rax ; \
++	movabsq	XNULINUX_X86_WIN_SCRATCH, %rax
++#define SWAPGS_TO_USER \
++	movabsq	%rax, XNULINUX_X86_WIN_SCRATCH ; \
++	movabsq	XNULINUX_X86_WIN_LINUX_GS, %rax ; \
++	wrgsbase %rax ; \
++	movabsq	XNULINUX_X86_WIN_SCRATCH, %rax ; \
++	swapgs
++#else
++#define SWAPGS_FROM_USER	swapgs
++#define SWAPGS_TO_USER		swapgs
++#endif
++
+ #if DEBUG
+ #define	DEBUG_IDT64 		1	
+ #endif
+@@ -183,7 +210,7 @@ Entry(idt64_page_fault)
+ 	cmpq	%rbx, %rcx
+ 
+ 	/* note that the next 3 instructions do not affect RFLAGS */
+-	swapgs
++	SWAPGS_FROM_USER
+ 	leaq	EXT(idt64_hndl_table0)(%rip), %rax
+ 	mov	16(%rax), %rax	/* Offset of per-CPU shadow */
+ 
+@@ -257,7 +284,7 @@ Entry(idt64_debug)
+ 	addq	$0x18, %rsp	/* Remove synthesized interrupt stack frame */
+ 	jmp	EXT(ret64_iret)
+ 2:
+-	swapgs					/* direct from user */
++	SWAPGS_FROM_USER					/* direct from user */
+ 1:
+ 	pop	%rdx
+ 
+@@ -442,7 +469,7 @@ Entry(idt64_nmi)
+ 	jz	1f
+ 
+ 	/* From user-space: copy interrupt state to user PCB */
+-	swapgs
++	SWAPGS_FROM_USER
+ 
+ 	leaq    EXT(idt64_hndl_table0)(%rip), %rax
+ 	mov     16(%rax), %rax /* Offset of per-CPU shadow */
+@@ -532,7 +559,7 @@ Entry(idt64_double_fault)
+ 
+ Entry(hi64_syscall)
+ Entry(idt64_syscall)
+-	swapgs
++	SWAPGS_FROM_USER
+      /* Use RAX as a temporary by shifting its contents into R11[32:63]
+       * The systemcall number is defined to be a 32-bit quantity, as is
+       * RFLAGS.
+@@ -689,7 +716,7 @@ L_dispatch:
+ 	testb	$3, 8+ISF64_CS(%rsp)
+ 	jz	1f
+ L_dispatch_from_user_no_push_rax:
+-	swapgs
++	SWAPGS_FROM_USER
+ 	leaq	EXT(idt64_hndl_table0)(%rip), %rax
+ 	mov	16(%rax), %rax	/* Offset of per-CPU shadow */
+ 
+@@ -777,7 +804,7 @@ Entry(ks_64bit_return)
+ #endif
+ 	mov	%rax, %cr3
+ 	/* Continue execution on the shared/doublemapped trampoline */
+-	swapgs
++	SWAPGS_TO_USER
+ 
+ L_chk_sysret:
+ 	pop	%rax	/* Matched to [B], above (segchk required) */
+@@ -927,7 +954,7 @@ L_restore_gs:
+ 	mov	%rax, %cr3
+ 	/* Continue execution on the shared/doublemapped trampoline */
+ 	pop	%rax
+-	swapgs
++	SWAPGS_TO_USER
+ 
+ 	/*
+ 	 * Returning to user; restore segment registers that might be used
+@@ -962,7 +989,7 @@ L_u64bit_entry_check:
+ 	 * Check we're not a confused 64-bit user.
+ 	 */
+ 	pushq	%rax
+-	swapgs
++	SWAPGS_FROM_USER
+ 	leaq	EXT(idt64_hndl_table0)(%rip), %rax
+ 	mov	16(%rax), %rax
+ 
+@@ -1070,7 +1097,7 @@ L_32_reset_cs:
+ #endif
+ 	mov	%r13, %cr3
+ 
+-	swapgs
++	SWAPGS_TO_USER
+ 
+ 	/*
+ 	 * Restore segment registers. A #GP taken here will push state onto IST1,
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index f495314..2db5101 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -1727,8 +1727,13 @@ pmap_create_options(
+ 			 */
+ 			extern struct xnulinux_x86_host *xnulinux_host;
+ 			if (xnulinux_host != NULL) {
++				/*
++				 * The user's top level too: interrupts and Linux's NMIs from user mode run Linux's code (and
++				 * idt64.s's entries read the window) before XNU switches to its kernel CR3.
++				 */
+ 				for (i = NPML4PG / 2; i < NPML4PG; i++) {
+ 					pml4[i] = kpml4[i];
++					pml4u[i] = kpml4[i];
+ 				}
+ 			}
+ 		}
+diff --git a/pexpert/i386/pe_serial.c b/pexpert/i386/pe_serial.c
+index 5e62f29..fe5c445 100644
+--- a/pexpert/i386/pe_serial.c
++++ b/pexpert/i386/pe_serial.c
+@@ -651,9 +651,21 @@ serial_putc_options( char c, __unused bool poll )
+ 	serial_putc(c);
+ }
+ 
++#if XNULINUX_X86
++/* Hosted by Linux: no UART of XNU's (pal_serial_init); the console's characters go to the host in lines */
++extern struct xnulinux_x86_host *xnulinux_host;
++extern void xnulinux_putc(char c);
++#endif
++
+ void
+ serial_putc( char c )
+ {
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		xnulinux_putc(c);
++		return;
++	}
++#endif
+ 	uart_putc(c);
+ }
+ 

@@ -1,0 +1,22 @@
+diff --git a/osfmk/mach/i386/vm_param.h b/osfmk/mach/i386/vm_param.h
+index 4936fe4..77a5637 100644
+--- a/osfmk/mach/i386/vm_param.h
++++ b/osfmk/mach/i386/vm_param.h
+@@ -227,7 +227,17 @@
+ #define VM_MIN_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFF8000000000UL)
+ #define VM_MIN_KERNEL_PAGE              ((ppnum_t)0)
+ #define VM_MIN_KERNEL_AND_KEXT_ADDRESS  (VM_MIN_KERNEL_ADDRESS - 0x80000000ULL)
++#if XNULINUX_X86
++/*
++ * Hosted by Linux (xnulinux, docs/x86_64-boot.md): this top-level slot (511) is shared with Linux one level down.
++ * Linux keeps its kernel image, modules, fixmap and vsyscall page in the top 2 GiB of it and maps EFI runtime services
++ * from 0xffffffef00000000 (in its EFI page tables); the kernel map ends below both, so XNU's second-level entries
++ * 0..443 and Linux's 444..511 never meet.
++ */
++#define VM_MAX_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFFEEFFFFEFFFUL)
++#else
+ #define VM_MAX_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFFFFFFFFEFFFUL)
++#endif
+ #define VM_MAX_KERNEL_ADDRESS_EFI32     ((vm_offset_t) 0xFFFFFF80FFFFEFFFUL)
+ #define KEXT_ALLOC_MAX_OFFSET           (2 * 1024 * 1024 * 1024UL)
+ #define KEXT_ALLOC_BASE(x)              ((x) - KEXT_ALLOC_MAX_OFFSET)

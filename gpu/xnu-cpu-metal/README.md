@@ -38,3 +38,60 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - `/Library/GPUBundles` is trusted only with `CSR_ALLOW_UNRESTRICTED_FS` (boot-arg `lp-sip0=2` in the hosted kernel).
 - The device class must conform to `MTLDeviceSPI` (`MTLAddDevice` asserts it).
 - `targetDeviceArchitecture` must be an `MTLTargetDeviceArchitecture` (the AIR type here), or binary archives assert.
+- A browser's GPU process (Chrome's) may write no file but the system Metal cache's own, by name, so no directory takes
+  the shader cache: the device then opens with its shaders kept in memory (`patches/metal2vulkan/0006`), and says so
+  once. Its sandbox lets it open the bridge's user client because that hangs off an `IOAccelerator`.
+- That process is arm64e (Chrome's "Aperitif" helpers) and draws through ANGLE, Dawn and Skia Graphite, which need what
+  CoreAnimation does not: multisample passes that resolve into a texture, store actions set by the encoder, depth bias,
+  indirect draws, the copies with `options:`, the device's own answer to `supportsTextureSampleCount:`
+  (`scripts/test-render-ci.sh` draws each and reads it back).
+- The accelerator's parent must not carry the host GPU's `vendor-id`: ANGLE's Metal backend refuses a Mac whose GPU is
+  NVIDIA's ("unsupported due to scarcity of the hardware"), looks for the vendor from the device's parent upwards, and
+  Chrome then falls back to software for everything. Without one Dawn logs "Failed to find vendor id" and goes on.
+- NVIDIA's shader compiler (580.178.04) ends the host's render worker on one comparison of metal2vulkan's flat-grid
+  kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
+- A texture's swizzle (its descriptor's, or a view's) reaches metal2vulkan: ANGLE reads a depth texture as
+  `(d, 0, 0, 1)` through a view swizzled `(red, zero, zero, one)`, where the unswizzled read is Metal's `(d, d, d, 1)`.
+- A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
+  addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
+  access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+
+## Metal 4's command model
+`XcmMetal4.inc.mm` (part of the plugin's one source file) gives the device `MTL4CommandQueue`, `MTL4CommandBuffer`, argument
+tables (with dynamic vertex strides), residency sets, `MTL4Compiler`, `MTL4CounterHeap`, `MTL4Archive`,
+`MTL4PipelineDataSetSerializer`, `MTL4BinaryFunction`, `MTLDynamicLibrary`, `MTLTensor`, `MTLIndirectCommandBuffer`,
+`MTLRasterizationRateMap`, `MTLHeap` (automatic/placement/sparse), `MTLResourceStateCommandEncoder`, and `MTLLogState`
+over `libxnu_m2v.dylib`. Render, compute, copy, object/mesh and tile stages, indirect command buffers (compute and render),
+indirect thread dispatches, delayed render pipeline specialization, stitched functions, vertex amplification, depth bounds
+testing (Vulkan `depthBounds`), logical-to-physical color attachment mapping, custom MSAA sample positions, rasterization
+rate maps (VRS), placement sparse textures and buffers, shader log states, suspended passes, fences, barriers, events
+between queues, commit feedback, function constants and pipelines made behind the caller work. What remains unsupported on
+Intel UHD GT1 fails cleanly with an error and runs nothing: ray tracing (acceleration structures, which Intel UHD GT1 lacks
+Vulkan hardware extensions for) and Apple's machine learning pipelines/encoders.
+
+- The device answers YES to `supportsFamily:` for `MTLGPUFamilyMetal3` and `MTLGPUFamilyMetal4` (so macOS System Information
+  reports `Metal Support: Metal 4` and apps take Metal 4 paths), while ray tracing and ML encoder calls still return clean
+  unsupported errors on Intel UHD GT1.
+- `-signalDrawable:` waits on the CPU until the queue's work is done; a program that calls it behind a `-waitForEvent:` of
+  an event that same thread signals later waits for ever.
+- The feedback's GPU times and counter heap timestamps are host `CLOCK_UPTIME_RAW` timestamps ordered around GPU work completion.
+
+`test/test_metal4.mm` computes, copies and draws with it (64 checks) and compares what it reads back; `test/metal4_window.mm`
+draws a window with it alone. Both are for the hosted macOS.
+
+## Drawing the screen's surfaces in the GPU's own layout
+
+A surface whose pages the GPU draws in place is rows of pixels, and an Intel GPU draws such an image a pixel a clock: one
+full 3840x2160 layer takes 5.8 ms, 0.9 ms in the GPU's own layout (UHD Graphics, TGL GT1). WindowServer's large BGRA
+surfaces are therefore drawn in a twin of that layout, and each command buffer ends with a pass that copies what it drew to
+the surface, four pixels to one of 128 bits (2.9 ms). Between two frames CoreDisplay brings the next framebuffer up to
+date in a command buffer of its own: that copy is put off, as the next frame's does for both (after 150 ms without one it
+is made). A command buffer that draws anything besides the last frame is a frame itself, and is copied at once: with one
+window changing, CoreDisplay does both in one, and the screen went back to old frames while those were put off. A surface that someone else writes loses its twin and is drawn in
+place from then on. Two files, looked at when a program first draws, are for comparing:
+
+- `/var/tmp/xnu-cpu-metal-no-twin`: no twins.
+- `/var/tmp/xnu-cpu-metal-emulate-in-place`: where the GPU does not import pages (a test machine), surfaces are drawn in
+  buffers of their layout, with CPU copies between: slower, and the same drawing.
+
+Measured in such a test machine, six runs each, alternating: the wait for the GPU went from 42.9 to 26.4 ms a frame.

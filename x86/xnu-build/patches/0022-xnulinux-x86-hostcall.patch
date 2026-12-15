@@ -1,0 +1,46 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -445,6 +445,42 @@
+ }
+ 
+ /*
++ * Host calls (fki_hostcall, /dev/xnu-hostcall): the Linux bridge used by XnuDrm. Request and reply share the host's
++ * bounce buffer (mapped in both worlds); serialized by xnulinux_hc_lock.
++ */
++static LCK_GRP_DECLARE(xnulinux_hc_grp, "xnulinux_hc");
++static LCK_MTX_DECLARE(xnulinux_hc_lock, &xnulinux_hc_grp);
++
++long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
++
++long
++linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max)
++{
++	long long r;
++
++	if (xnulinux_host == NULL || xnulinux_host->hostcall == NULL || xnulinux_host->hostcall_bounce == NULL) {
++		return -19;	/* -ENODEV */
++	}
++	if (len > xnulinux_host->hostcall_bounce_size) {
++		return -90;	/* -EMSGSIZE */
++	}
++	if (max > xnulinux_host->hostcall_bounce_size) {
++		max = (unsigned long)xnulinux_host->hostcall_bounce_size;
++	}
++	lck_mtx_lock(&xnulinux_hc_lock);
++	if (len) {
++		memcpy(xnulinux_host->hostcall_bounce, req, len);
++	}
++	r = xnulinux_host->hostcall(len, max);
++	if (r > 0 && reply != NULL) {
++		unsigned long n = (unsigned long)r <= max ? (unsigned long)r : max;
++		memcpy(reply, xnulinux_host->hostcall_bounce, n);
++	}
++	lck_mtx_unlock(&xnulinux_hc_lock);
++	return (long)r;
++}
++
++/*
+  * A debugging aid while XNU is brought up hosted: boot-arg xnulinux_threads=N prints every thread's state, wait
+  * event, process (pid and name), kernel backtrace (saved frame pointers) and, for a user thread, user backtrace N seconds
+  * into the boot, for a boot that waits forever.

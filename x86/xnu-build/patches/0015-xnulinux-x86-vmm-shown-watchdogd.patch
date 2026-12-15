@@ -1,0 +1,52 @@
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index 7259c8c..1330b74 100644
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -30,7 +30,7 @@
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
+ #include <stdbool.h>
+-#if defined(BCM2837)
++#if defined(BCM2837) || XNULINUX_X86
+ #include <sys/proc.h>
+ #include <pexpert/pexpert.h>
+ #endif
+@@ -179,6 +179,38 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ 		}
+ 	}
+ #endif /* BCM2837 */
++#if XNULINUX_X86
++	/*
++	 * Hosted by Linux on a PC (docs/x86_64-boot.md): no VMM, and no SMC, so AppleSMC never starts and never creates the
++	 * IOWatchdog service (watchdog.kext's IOWatchdogx86). watchdogd, finding none, exits when a VMM is present ("detected
++	 * virtual machine environment and no watchdog KEXT found, exiting...") and crashes on purpose when not, and launchd
++	 * panics on its third crash. The processes boot-arg vmm-shown=NAME[,NAME...] names (default watchdogd; empty for
++	 * none) read 1; every other one reads the CPU's answer.
++	 */
++	if (!vmm_present) {
++		extern struct xnulinux_x86_host *xnulinux_host;
++		static char shown[128];
++		static int shown_read;
++
++		if (!shown_read) {
++			if (!PE_parse_boot_arg_str("vmm-shown", shown, sizeof(shown))) {
++				strlcpy(shown, "watchdogd", sizeof(shown));
++			}
++			shown_read = 1;
++		}
++		const char *name = proc_best_name(current_proc());
++		size_t name_len = strlen(name);
++		for (const char *at = shown; xnulinux_host != NULL && *at;) {
++			const char *comma = strchr(at, ',');
++			size_t len = comma ? (size_t)(comma - at) : strlen(at);
++			if (len == name_len && !strncmp(at, name, name_len)) {
++				vmm_present = 1;
++				break;
++			}
++			at += len + (comma != NULL);
++		}
++	}
++#endif /* XNULINUX_X86 */
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

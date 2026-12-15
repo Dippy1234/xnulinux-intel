@@ -1,0 +1,240 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5362b32..50fef72 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -587,7 +587,7 @@ bsd_init(void)
+ 
+ #define DEBUG_BSDINIT 0
+ 
+-#if DEBUG_BSDINIT
++#if DEBUG_BSDINIT || XNULINUX_X86	/* xnulinux: bsd_init's steps on the (hosted) serial console */
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
+ #else
+ #define bsd_init_kprintf(x, ...) boot_progress_stage("bsd_init: " x)
+diff --git a/osfmk/i386/mp_desc.c b/osfmk/i386/mp_desc.c
+index 9d70163..c31fb7b 100644
+--- a/osfmk/i386/mp_desc.c
++++ b/osfmk/i386/mp_desc.c
+@@ -57,6 +57,7 @@
+ /*
+  */
+ 
++#include <xnulinux_x86/xnulinux_x86_host.h>
+ #include <kern/cpu_number.h>
+ #include <kern/cpu_data.h>
+ #include <kern/percpu.h>
+@@ -76,6 +77,7 @@
+ #include <i386/mp.h>
+ #include <i386/pmap.h>
+ #include <i386/postcode.h>
++#include <i386/trap.h>
+ #include <i386/pmap_internal.h>
+ #if CONFIG_MCA
+ #include <i386/machine_check.h>
+@@ -463,6 +465,62 @@ cpu_desc_init(cpu_data_t *cdp)
+ 		panic("cpu_desc_init() sysenter stack not 16-byte aligned");
+ 	}
+ }
++#if XNULINUX_X86
++extern struct xnulinux_x86_host *xnulinux_host;
++
++/*
++ * Hosted: an IDT of XNU's exception handlers (those on IST1 moved to IST7, which Linux leaves unused: the host loads
++ * XNU's fault stack there while XNU runs) and of the host's gates: Linux's own for NMI, #DF, #MC, #VE and #VC, the
++ * world switch's for every hardware interrupt, which Linux takes. XNU keeps the vectors it raises itself with `int`
++ * (0x7f, 0x80-0x82: its user traps; 0xff: T_PREEMPT). Its local APIC's interrupts reach it from the host, which jumps
++ * to the handler XNU lists for the vector in the host's table (xnulinux_host->vectors).
++ */
++static struct real_gate64 hosted_idt64[IDTSZ] __attribute__((aligned(PAGE_SIZE)));
++
++static bool
++hosted_vector_is_xnus(int v)
++{
++	if (v < 32) {
++		return v != 2 && v != 8 && v != 18 && v != 20 && v != 29;
++	}
++	return v == 0x7f || (v >= 0x80 && v <= 0x82) || v == T_PREEMPT;
++}
++
++static void
++hosted_idt_load(cpu_data_t *cdp)
++{
++	const struct real_gate64 *host_idt = (const struct real_gate64 *)xnulinux_host->idt;
++	const struct real_gate64 *xnu = (const struct real_gate64 *)(void *)master_idt64;
++	static bool built;
++	struct {
++		uint16_t size;
++		uint64_t base;
++	} __attribute__((packed)) idtr;
++
++	if (!built) {
++		for (int v = 0; v < IDTSZ; v++) {
++			struct real_gate64 g = xnu[v];
++
++			xnulinux_host->vectors[v] = g.offset_low16 | ((uint64_t)g.offset_high16 << 16) |
++			    ((uint64_t)g.offset_top32 << 32);
++			if (hosted_vector_is_xnus(v)) {
++				if (g.IST == 1) {
++					g.IST = 7;
++				}
++				hosted_idt64[v] = g;
++			} else {
++				hosted_idt64[v] = host_idt[v];
++			}
++		}
++		built = true;
++	}
++	*xnulinux_host->fault_stack = cdp->cpu_desc_index.cdi_ktssb->ist1;
++	idtr.size = 0x1000 + cdp->cpu_number;	/* as below: the CPU number, which user code reads with sidt (_os_cpu_number) */
++	idtr.base = (uint64_t)hosted_idt64;
++	lidt((uintptr_t *)&idtr);
++}
++#endif
++
+ void
+ cpu_desc_load(cpu_data_t *cdp)
+ {
+@@ -473,6 +531,13 @@ cpu_desc_load(cpu_data_t *cdp)
+ 	/* Stuff the kernel per-cpu data area address into the MSRs */
+ 	postcode(CPU_DESC_LOAD_GS_BASE);
+ 	wrmsr64(MSR_IA32_GS_BASE, (uintptr_t) cdp);
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		/* hosted: Linux's GDT, TSS and LDT stay loaded; the IDT is XNU's and the host's (above) */
++		hosted_idt_load(cdp);
++		return;
++	}
++#endif
+ 	postcode(CPU_DESC_LOAD_KERNEL_GS_BASE);
+ 	wrmsr64(MSR_IA32_KERNEL_GS_BASE, (uintptr_t) cdp);
+ 
+@@ -508,6 +573,12 @@ void
+ cpu_syscall_init(cpu_data_t *cdp)
+ {
+ #pragma unused(cdp)
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		/* hosted: SYSENTER, STAR, FMASK and EFER stay Linux's; SYSCALL's entry goes through the world switch */
++		return;
++	}
++#endif
+ 
+ 	wrmsr64(MSR_IA32_SYSENTER_CS, SYSENTER_CS);
+ 	wrmsr64(MSR_IA32_SYSENTER_EIP, DBLMAP((uintptr_t) hi64_sysenter));
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index 94e3292..44d057b 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -870,13 +870,20 @@ kalloc_type_handle_parray_var(void)
+ 	 * beginning. Walk through them and assign a random pointer heap to each
+ 	 * type detected by typename.
+ 	 */
+-	while (kalloc_type_is_ptr_array(kt->kt_flags)) {
++	/*
++	 * xnulinux: bounded by kt_count. Apple's kernel always has views that are not pointer arrays after these; a
++	 * hosted kernel built without type signatures may have only kexts' views, all of them pointer arrays.
++	 */
++	while (i < kt_count && kalloc_type_is_ptr_array(kt->kt_flags)) {
+ 		uint32_t heap_id = kmem_get_random16(1) + KT_VAR_PTR_HEAP0;
+ 		const char *c_name = kt->kt_name;
+ 		uint32_t p_i = i;
+ 
+ 		while (strcmp(c_name, p_name) == 0) {
+ 			i++;
++			if (i >= kt_count) {
++				break;
++			}
+ 			kt = kt_buffer[i].ktv_var;
+ 			c_name = kt->kt_name;
+ 		}
+@@ -1009,7 +1016,7 @@ kalloc_type_view_copy(
+ 		 * Note that KT_VAR_DATA_HEAP is fake "data" heap, variable kalloc_type handles
+ 		 * the actual redirection in the entry points kalloc/kfree_type_var_impl.
+ 		 */
+-#ifdef BCM2837
++#if defined(BCM2837) || XNULINUX_X86
+ 		/* port: the views of kexts carry Apple's real type signatures, but the kernel's are all data (no type summary); one heap policy for both */
+ 		if (!kalloc_type_is_data(kt_flags)) {
+ 			/* the entry points read the flag from the view itself */
+@@ -1050,7 +1057,15 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 		panic("kalloc_type_view_parse: wasn't able to determine kc format");
+ 	}
+ 
+-	if (kc_format == KCFormatStatic) {
++#if XNULINUX_X86
++	extern struct xnulinux_x86_host *xnulinux_host;
++	/* hosted: a bare kernel, no kernel collection and no kexts in it, so only xnu's own section */
++	bool hosted_bare = xnulinux_host != NULL && kc_format == KCFormatDynamic;
++#else
++	const bool hosted_bare = false;
++#endif
++
++	if (kc_format == KCFormatStatic || hosted_bare) {
+ 		/*
+ 		 * If kc is static or KCGEN, __kalloc_type sections from kexts and
+ 		 * xnu are coalesced.
+@@ -1426,6 +1441,15 @@ kalloc_type_distribute_budget(
+ 	remaining_zones -= min_sig;
+ 	total_sig -= min_sig;
+ 	assigned_zones += min_sig;
++#if XNULINUX_X86
++	/*
++	 * Every signature already has its minimum (with views from kexts but no type summary, sizes can hold exactly
++	 * min_zones_per_size signatures): nothing left to share out, and dividing by it would trap.
++	 */
++	if (total_sig == 0) {
++		return remaining_zones + min_sig - assigned_zones;
++	}
++#endif
+ 
+ 	for (uint16_t i = 0; i < MAX_K_ZONE(kt_zone_cfg); i++) {
+ 		uint16_t freq = freq_list[i];
+@@ -1506,6 +1530,12 @@ kalloc_type_redistribute_budget(
+ 	for (uint16_t i = 0; i < 3; i++) {
+ 		top_zone_total += sorted_zones[i].nzones;
+ 	}
++#if XNULINUX_X86
++	/* no zones to borrow from (kalloc_type_distribute_budget, hosted): as they are */
++	if (top_zone_total == 0) {
++		return;
++	}
++#endif
+ 
+ 	/*
+ 	 * Borrow zones from the top 3 sizeclasses and redistribute to those
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index a004862..6b9e287 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -819,12 +819,15 @@ kernel_bootstrap_thread(void)
+ 	// Reset interrupts masked timeout before we enable interrupts
+ 	ml_spin_debug_clear_self();
+ #endif
++	kernel_bootstrap_log("spllo");
+ 	(void) spllo();         /* Allow interruptions */
+ 
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */
++	kernel_bootstrap_log("initialize_screen");
+ 	initialize_screen(NULL, kPEAcquireScreen);
++	kernel_bootstrap_log("vm_commpage_init");
+ 
+ 	/*
+ 	 *	Initialize the shared region module.
+@@ -915,6 +918,7 @@ kernel_bootstrap_thread(void)
+ 	 * max_cpus must be nailed down by the time PE_lockdown_iokit() finishes,
+ 	 * at the latest
+ 	 */
++	kernel_bootstrap_log("vm_set_restrictions");
+ 	vm_set_restrictions(machine_info.max_cpus);
+ 
+ 
+@@ -926,6 +930,7 @@ kernel_bootstrap_thread(void)
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef  MACH_BSD
++	kernel_bootstrap_log("bsd_init");
+ 	bsd_init();
+ #endif
+ 

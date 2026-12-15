@@ -12,12 +12,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <drm/drm.h>
@@ -31,6 +34,10 @@ struct xnu_hostcall_range { uint64_t va, len; };
 #define XNU_HOSTCALL_PIN _IOW('X', 2, struct xnu_hostcall_range)
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
 
+struct xnu_hostcall_foreign { uint64_t ranges, count; };
+#define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)
+#define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)
+
 #define MAX_CLIENTS 256
 #define MAX_MAPS 65536
 #define MAX_FENCES 65536
@@ -39,6 +46,15 @@ static const char *node = "/dev/dri/renderD128";
 static int hc = -1;
 int verbose;
 static int virgl;
+static const char *dgpu_exec, *dgpu_sleep;
+static int dgpu_idle_secs = 10;
+static int is_worker, worker_sock = -1, worker_hc = -1;
+static int dgpu_sock = -1;
+static pid_t dgpu_pid = -1;
+static int dgpu_clients;
+static uint64_t dgpu_idle_since;
+static volatile sig_atomic_t stopping;
+static void on_stop(int sig) { (void)sig; stopping = 1; }
 static int clients[MAX_CLIENTS];	/* DRM fd + 1 (0: free) */
 static struct map { int client; void *va; size_t len; } maps[MAX_MAPS];
 static struct fence { int client; int fd; } fences[MAX_FENCES];	/* fd + 1 */
@@ -135,6 +151,20 @@ static int do_ioctl(int fd, uint32_t client, uint32_t nr, uint8_t *p, uint32_t p
 	return r < 0 ? -errno : 0;
 }
 
+int xnudrmd_foreign(const struct xnudrm_range *rg, uint32_t nr)
+{
+	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
+	int fd = ioctl(hc, XNU_HOSTCALL_FOREIGN, &a);
+	return fd < 0 ? -errno : fd;
+}
+
+int xnudrmd_foreign_held(const struct xnudrm_range *rg, uint32_t nr)
+{
+	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
+	int r = ioctl(hc, XNU_HOSTCALL_FOREIGN_HELD, &a);
+	return r < 0 ? -errno : r;
+}
+
 int xnudrmd_pin(void *va, size_t len)
 {
 	struct xnu_hostcall_range r = { (uintptr_t)va, (len + 4095) & ~(size_t)4095 };
@@ -200,6 +230,131 @@ static void drop_client(uint32_t c)
 	clients[c] = 0;
 }
 
+#ifdef XNUDRM_VIRGL
+static uint64_t now_sec(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec;
+}
+
+static int sock_write_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = buf;
+	size_t off = 0;
+	while (off < len) {
+		ssize_t w = write(fd, p + off, len - off);
+		if (w > 0) off += (size_t)w;
+		else if (w < 0 && errno == EINTR) continue;
+		else return -1;
+	}
+	return 0;
+}
+
+static int sock_read_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = buf;
+	size_t off = 0;
+	while (off < len) {
+		ssize_t r = read(fd, p + off, len - off);
+		if (r > 0) off += (size_t)r;
+		else if (r == 0) return 0;
+		else if (errno == EINTR) continue;
+		else return -1;
+	}
+	return 1;
+}
+
+static int spawn_dgpu_worker(void)
+{
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) return -errno;
+	pid_t p = fork();
+	if (p < 0) {
+		int e = -errno;
+		close(sv[0]); close(sv[1]);
+		return e;
+	}
+	if (p == 0) {
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		signal(SIGPIPE, SIG_DFL);
+		int s_dup = fcntl(sv[1], F_DUPFD, 10);
+		int h_dup = fcntl(hc, F_DUPFD, 10);
+		if (s_dup < 0 || h_dup < 0) _exit(127);
+		if (dup2(s_dup, 3) < 0 || dup2(h_dup, 4) < 0) _exit(127);
+		fcntl(3, F_SETFD, 0);
+		fcntl(4, F_SETFD, 0);
+		if (s_dup > 4) close(s_dup);
+		if (h_dup > 4) close(h_dup);
+		close(sv[0]);
+		if (sv[1] > 4) close(sv[1]);
+		if (hc > 4) close(hc);
+		execl(dgpu_exec, dgpu_exec, (char *)NULL);
+		_exit(127);
+	}
+	close(sv[1]);
+	dgpu_sock = sv[0];
+	dgpu_pid = p;
+	dgpu_clients = 0;
+	dgpu_idle_since = 0;
+	fprintf(stderr, "xnudrmd: dGPU worker started (pid %d)\n", (int)p);
+	return 0;
+}
+
+static void stop_dgpu_worker(const char *why)
+{
+	if (dgpu_sock >= 0) { close(dgpu_sock); dgpu_sock = -1; }
+	if (dgpu_pid > 0) {
+		int st = 0, dead = 0;
+		for (int i = 0; i < 30; i++) {
+			pid_t r = waitpid(dgpu_pid, &st, WNOHANG);
+			if (r == dgpu_pid || r < 0) { dead = 1; break; }
+			usleep(100000);
+		}
+		if (!dead) {
+			kill(dgpu_pid, SIGTERM);
+			usleep(200000);
+			if (waitpid(dgpu_pid, &st, WNOHANG) != dgpu_pid) {
+				kill(dgpu_pid, SIGKILL);
+				waitpid(dgpu_pid, &st, 0);
+			}
+		}
+		dgpu_pid = -1;
+		dgpu_clients = 0;
+		dgpu_idle_since = 0;
+		if (dgpu_sleep && *dgpu_sleep) {
+			pid_t sp = fork();
+			if (sp == 0) {
+				signal(SIGTERM, SIG_DFL);
+				signal(SIGINT, SIG_DFL);
+				execl(dgpu_sleep, dgpu_sleep, (char *)NULL);
+				_exit(127);
+			}
+			if (sp > 0) waitpid(sp, NULL, 0);
+		}
+		fprintf(stderr, "xnudrmd: dGPU worker stopped (%s)\n", why);
+	} else {
+		dgpu_clients = 0;
+		dgpu_idle_since = 0;
+	}
+}
+
+static int dgpu_forward(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
+{
+	uint32_t mlen = (uint32_t)inlen, rmlen = 0;
+	if (sock_write_all(dgpu_sock, &mlen, sizeof(mlen)) < 0 || sock_write_all(dgpu_sock, in, mlen) < 0)
+		return -EPIPE;
+	if (sock_read_all(dgpu_sock, &rmlen, sizeof(rmlen)) <= 0 ||
+	    rmlen < 8 + sizeof(struct xnudrm_hdr) || rmlen > 8 + sizeof(struct xnudrm_hdr) + XNUDRM_MAX_MSG)
+		return -EPIPE;
+	if (sock_read_all(dgpu_sock, out, rmlen) <= 0)
+		return -EPIPE;
+	*outlen = rmlen;
+	return 0;
+}
+#endif
+
 static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 {
 	struct xnudrm_hdr *h = (void *)(in + 8), *rh = (void *)(out + 8);
@@ -216,6 +371,47 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 	*rh = *h;
 	rh->payload_len = 0;
 #ifdef XNUDRM_VIRGL
+	if (virgl && !is_worker) {
+		int want_dgpu = (h->op == XNUDRM_OPEN && h->arg1 == 1) ||
+		    (h->op != XNUDRM_OPEN && h->op != XNUDRM_GUEST_BLOB_HELD && (h->client & 0x80000000u));
+		if (want_dgpu) {
+			uint32_t orig_op = h->op, orig_client = h->client;
+			if (!dgpu_exec || !*dgpu_exec) {
+				rh->status = -ENODEV;
+				*outlen = 8 + sizeof(*rh);
+				return;
+			}
+			if (dgpu_pid <= 0 || dgpu_sock < 0) {
+				if (orig_op != XNUDRM_OPEN || (st = spawn_dgpu_worker()) < 0) {
+					rh->status = orig_op != XNUDRM_OPEN ? -EPIPE : st;
+					*outlen = 8 + sizeof(*rh);
+					return;
+				}
+			}
+			if (orig_op == XNUDRM_OPEN) h->arg1 = 0;
+			else h->client &= ~0x80000000u;
+			if (dgpu_forward(in, inlen, out, outlen) < 0) {
+				stop_dgpu_worker("worker IPC failed");
+				rh->client = orig_client;
+				rh->status = -EPIPE;
+				rh->payload_len = 0;
+				*outlen = 8 + sizeof(*rh);
+				return;
+			}
+			if (orig_op == XNUDRM_OPEN && rh->status == 0) {
+				rh->client |= 0x80000000u;
+				dgpu_clients++;
+				dgpu_idle_since = 0;
+			} else {
+				rh->client = orig_client;
+				if (orig_op == XNUDRM_CLOSE && rh->status == 0) {
+					if (dgpu_clients > 0) dgpu_clients--;
+					if (dgpu_clients == 0) dgpu_idle_since = now_sec();
+				}
+			}
+			return;
+		}
+	}
 	if (virgl) {
 		vg_serve(h, payload, rh, rpayload, &rlen);
 		st = rh->status;
@@ -264,7 +460,7 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 		if (h->op == XNUDRM_FENCE_CLOSE) { close(f->fd - 1); f->fd = 0; break; }
 		struct pollfd p = { .fd = f->fd - 1, .events = POLLIN };
 		int ms = h->arg1 ? (int)((h->arg1 + 999999) / 1000000) : 0;
-		int r = poll(&p, 1, ms > 50 ? 50 : ms);	/* never hold the hosted CPU in a host call longer than 50 ms */
+		int r = poll(&p, 1, ms > 2 ? 2 : ms);	/* never hold the hosted CPU or daemon longer than 2 ms */
 		st = r < 0 ? -errno : r == 0 ? -XNUDRM_ETIME : 0;
 		break;
 	}
@@ -285,19 +481,52 @@ int main(int argc, char **argv)
 	for (a = 1; a < argc; a++) {
 		if (!strcmp(argv[a], "-v")) verbose++;
 		else if (!strcmp(argv[a], "--virgl")) virgl = 1;
-		else node = argv[a];
+		else if (!strcmp(argv[a], "--dgpu-exec") && a + 1 < argc) dgpu_exec = argv[++a];
+		else if (!strcmp(argv[a], "--dgpu-sleep") && a + 1 < argc) dgpu_sleep = argv[++a];
+		else if (!strcmp(argv[a], "--dgpu-idle") && a + 1 < argc) {
+			dgpu_idle_secs = atoi(argv[++a]);
+			if (dgpu_idle_secs < 1) dgpu_idle_secs = 1;
+		} else if (!strcmp(argv[a], "--worker") && a + 2 < argc) {
+			is_worker = 1;
+			worker_sock = atoi(argv[++a]);
+			worker_hc = atoi(argv[++a]);
+		} else node = argv[a];
 	}
-	if (!virgl) {	/* a render node that is not virtio-gpu: be the virtio-gpu device */
+	if (!virgl && !is_worker) {	/* a render node that is not virtio-gpu: be the virtio-gpu device */
 		char name[32] = "";
 		struct drm_version v = { .name = name, .name_len = sizeof(name) - 1 };
 		int f = open(node, O_RDWR | O_CLOEXEC);
 		if (f >= 0 && !ioctl(f, DRM_IOCTL_VERSION, &v) && strcmp(name, "virtio_gpu")) virgl = 1;
 		if (f >= 0) close(f);
 	}
+	signal(SIGPIPE, SIG_IGN);
+	struct sigaction sa = { .sa_handler = on_stop };
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
 #ifdef XNUDRM_VIRGL
+	if (is_worker) {
+		hc = worker_hc;
+		if (vg_init()) return 1;
+		msg = malloc(8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr));
+		rep = malloc(8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr));
+		if (!msg || !rep) return 1;
+		while (!stopping) {
+			uint32_t mlen = 0;
+			int sr = sock_read_all(worker_sock, &mlen, sizeof(mlen));
+			if (sr <= 0) break;
+			if (mlen < 8 + sizeof(struct xnudrm_hdr) || mlen > 8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr)) break;
+			if (sock_read_all(worker_sock, msg, mlen) <= 0) break;
+			size_t rn = 0;
+			serve(msg, mlen, rep, &rn);
+			uint32_t rmlen = (uint32_t)rn;
+			if (sock_write_all(worker_sock, &rmlen, sizeof(rmlen)) < 0 || sock_write_all(worker_sock, rep, rmlen) < 0) break;
+		}
+		vg_shutdown();
+		return 0;
+	}
 	if (virgl && vg_init()) return 1;
 #else
-	if (virgl) { fprintf(stderr, "xnudrmd: %s is not virtio-gpu, and this build has no virglrenderer backend\n", node); return 1; }
+	if (virgl || is_worker) { fprintf(stderr, "xnudrmd: %s is not virtio-gpu, and this build has no virglrenderer backend\n", node); return 1; }
 #endif
 	hc = open("/dev/xnu-hostcall", O_RDWR | O_CLOEXEC);
 	if (hc < 0) { perror("/dev/xnu-hostcall"); return 1; }
@@ -305,13 +534,31 @@ int main(int argc, char **argv)
 	rep = malloc(8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr));
 	if (!msg || !rep) return 1;
 	fprintf(stderr, "xnudrmd: serving %s\n", virgl ? "virglrenderer (Venus)" : node);
-	for (;;) {
+	while (!stopping) {
+#ifdef XNUDRM_VIRGL
+		if (dgpu_pid > 0) {
+			if (waitpid(dgpu_pid, NULL, WNOHANG) == dgpu_pid) {
+				dgpu_pid = -1;
+				stop_dgpu_worker("worker exited");
+			} else if (dgpu_clients == 0 && dgpu_idle_since && (int)(now_sec() - dgpu_idle_since) >= dgpu_idle_secs) {
+				stop_dgpu_worker("idle timeout");
+			}
+		}
+		struct pollfd p = { .fd = hc, .events = POLLIN };
+		int pr = poll(&p, 1, dgpu_pid > 0 ? 1000 : -1);
+		if (pr < 0) {
+			if (errno == EINTR) continue;
+			perror("poll");
+			break;
+		}
+		if (pr == 0) continue;
+#endif
 		ssize_t n = read(hc, msg, 8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr));
 		size_t rn;
 		if (n < 0) {
 			if (errno == EINTR || errno == EAGAIN) continue;
 			perror("read");
-			return 1;
+			break;
 		}
 		struct timespec t0, t1;
 		if (verbose) clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -325,4 +572,9 @@ int main(int argc, char **argv)
 		}
 		if (write(hc, rep, rn) < 0 && errno != ESTALE) perror("write");
 	}
+#ifdef XNUDRM_VIRGL
+	stop_dgpu_worker("shutdown");
+	if (virgl) vg_shutdown();
+#endif
+	return 0;
 }

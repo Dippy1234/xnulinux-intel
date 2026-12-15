@@ -20,7 +20,7 @@
 #include "xnudrmd.h"
 
 #define CAPSET_VENUS 4	/* VIRTGPU_DRM_CAPSET_VENUS; older kernel headers do not name it */
-#define VG_CLIENTS 256
+#define VG_CLIENTS 256	/* client 1..255 (bit 31 is reserved by xnudrmd for dGPU routing) */
 #define VG_RES 65536
 #define VG_FENCES 65536
 
@@ -230,6 +230,7 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
 	int r;
 
 	if (!rs || rs->client != c || !len) return -EINVAL;
+	if (rs->blob_mem == VIRTGPU_BLOB_MEM_GUEST) return -EPERM;	/* the client's own pages */
 	if (!rs->va) {
 		void *va = NULL;
 		uint64_t maplen = 0;
@@ -248,8 +249,12 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
 	if (len > ((rs->maplen + 4095) & ~(uint64_t)4095)) return -EINVAL;
 	if ((r = xnudrmd_ranges(rs->va, len, (struct xnudrm_range *)out, &nr))) return r;
 	h->arg0 = id;	/* the map's id */
+	uint32_t info = 0;
+	if (!virgl_renderer_resource_get_map_info(id, &info) &&
+	    (info & VIRGL_RENDERER_MAP_CACHE_MASK) == VIRGL_RENDERER_MAP_CACHE_CACHED)
+		h->flags = XNUDRM_MAP_CACHED;
 	*outlen = nr * sizeof(struct xnudrm_range);
-	if (verbose) fprintf(stderr, "map: resource %u, %zu bytes, %u ranges, first pa %#llx\n", id, len, nr, (unsigned long long)((struct xnudrm_range *)out)->pa);
+	if (verbose) fprintf(stderr, "map: resource %u, %zu bytes, %u ranges, cache type %u, first pa %#llx\n", id, len, nr, info & VIRGL_RENDERER_MAP_CACHE_MASK, (unsigned long long)((struct xnudrm_range *)out)->pa);
 	return 0;
 }
 
@@ -263,14 +268,14 @@ static uint64_t now_ns(void)
 /* No fence descriptor without the renderer's fence thread: poll. */
 static int fence_wait(uint32_t c, struct fence *f, uint64_t ns)
 {
-	/* at most 50 ms per host call, by the clock: a usleep(100) takes half as long again */
-	uint64_t end = now_ns() + (ns > 50000000 ? 50000000 : ns);
+	/* at most 2 ms per host call so one waiting client never stalls WindowServer or other apps */
+	uint64_t end = now_ns() + (ns > 2000000 ? 2000000 : ns);
 
 	for (;;) {
 		virgl_renderer_context_poll(c);
 		if (f->state == 2) return 0;
 		if (now_ns() >= end) return -XNUDRM_ETIME;
-		usleep(100);
+		usleep(50);
 	}
 }
 
@@ -304,6 +309,36 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		if (!open) { st = -EBADF; break; }
 		st = do_map(c, rh, rpayload, rlen);
 		break;
+	case XNUDRM_GUEST_BLOB: {
+		const struct xnudrm_range *rg = (const void *)payload;
+		uint32_t nr = h->payload_len / sizeof(*rg), id, i;
+		uint64_t size = 0;
+		int fd, r;
+		if (!open || clients[c] != 2 || !nr || h->payload_len % sizeof(*rg)) { st = -EINVAL; break; }
+		if (getenv("XNUDRM_NO_GUEST_BLOB")) { st = -EOPNOTSUPP; break; }	/* to compare: surfaces are copied then */
+		for (i = 0; i < nr; i++) size += rg[i].len;
+		for (id = 1; id < VG_RES && res[id].client; id++) ;
+		if (id == VG_RES) { st = -ENOMEM; break; }
+		if ((fd = xnudrmd_foreign(rg, nr)) < 0) { st = fd; break; }
+		struct virgl_renderer_resource_import_blob_args b = {
+			.res_handle = id, .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D, .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF,
+			.fd = fd, .size = size,
+		};
+		if ((r = virgl_renderer_resource_import_blob(&b))) { close(fd); st = vgerr(r); break; }
+		virgl_renderer_ctx_attach_resource(c, id);
+		res[id] = (struct res){ .client = c, .blob_mem = VIRTGPU_BLOB_MEM_GUEST, .size = size };
+		rh->arg0 = rh->arg1 = id;
+		if (verbose) fprintf(stderr, "guest blob: client %u resource %u, %llu bytes in %u ranges\n", c, id, (unsigned long long)size, nr);
+		break;
+	}
+	case XNUDRM_GUEST_BLOB_HELD: {
+		int r;
+		if (!h->payload_len || h->payload_len % sizeof(struct xnudrm_range)) { st = -EINVAL; break; }
+		r = xnudrmd_foreign_held((const void *)payload, h->payload_len / sizeof(struct xnudrm_range));
+		if (r < 0) st = r;
+		else rh->arg0 = r;
+		break;
+	}
 	case XNUDRM_UNMAP:	/* the mapping stays until its resource goes (GEM_CLOSE) */
 		if (!open || !h->arg0 || h->arg0 >= VG_RES || res[h->arg0].client != c || !res[h->arg0].va) st = -EINVAL;
 		break;
@@ -319,4 +354,21 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		st = -ENOSYS;
 	}
 	rh->status = st;
+}
+
+int vg_active_clients(void)
+{
+	int n = 0;
+	for (uint32_t i = 1; i < VG_CLIENTS; i++)
+		if (clients[i]) n++;
+	return n;
+}
+
+void vg_shutdown(void)
+{
+	for (uint32_t i = 1; i < VG_CLIENTS; i++)
+		if (clients[i]) drop_client(i);
+	free(cmdbuf);
+	cmdbuf = NULL;
+	virgl_renderer_cleanup(NULL);
 }

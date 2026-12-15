@@ -1,0 +1,82 @@
+diff --git a/osfmk/i386/commpage/commpage.c b/osfmk/i386/commpage/commpage.c
+index 5386f2b..aaf885d 100644
+--- a/osfmk/i386/commpage/commpage.c
++++ b/osfmk/i386/commpage/commpage.c
+@@ -216,6 +216,17 @@ commpage_allocate(
+ 	 */
+ 	kr = vm_protect(kernel_map, kernel_addr, area_used, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+ 	assert(kr == KERN_SUCCESS);
++#if XNULINUX_X86
++	/*
++	 * vm_protect leaves the kernel's mapping read-only until the first write faults it back to writable. The timer
++	 * interrupt writes the commpage (commpage_update_mach_approximate_time) as soon as commPagePtr32/64 are set, and
++	 * a write fault in an interrupt panics: so write each page here, in this thread, before the caller sets them.
++	 * Hosted, a timer interrupt during commpage_populate's first fault came often enough to panic one boot in three.
++	 */
++	for (size_t off = 0; off < area_used; off += PAGE_SIZE) {
++		*(volatile char *)(uintptr_t)(kernel_addr + off) = 0;
++	}
++#endif
+ 
+ 	return (void*)(intptr_t)kernel_addr;                     // return address in kernel map
+ }
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index af39c65..b30000f 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -177,6 +177,9 @@ pdpt_entry_t            *IdlePDPT;
+ pml4_entry_t            *IdlePML4;
+ 
+ int                     kernPhysPML4Index;
++#if XNULINUX_X86
++int                     kernDblmapPML4Index = KERNEL_KASAN_PML4_FIRST - 1;
++#endif
+ int                     kernPhysPML4EntryCount;
+ 
+ /*
+@@ -446,6 +449,27 @@ Idle_PTs_init(void)
+ 	 */
+ 	rand64 = early_random();
+ 	physmap_init(rand64 & 0xFF, &new_physmap_base, &new_physmap_max);
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		/*
++		 * Hosted: the double map goes in Linux's guard hole (slots 256..271, kept for a hypervisor; 256 is the world
++		 * switch's window). XNU's own slot, 493, is in the range where Linux randomizes its direct map, vmalloc
++		 * and vmemmap regions at each boot (up to 507), and Linux sometimes takes it.
++		 */
++		uint32_t slot = 0;
++
++		for (int i = 257; i < 272; i++) {
++			if (!(xnulinux_host->kernel_top[i - 256] & INTEL_PTE_VALID)) {
++				kernDblmapPML4Index = i;
++				break;
++			}
++		}
++		if (PE_parse_boot_argn("xnulinux_dblmap", &slot, sizeof(slot)) && slot > 256 && slot < 509 &&
++		    !(xnulinux_host->kernel_top[slot - 256] & INTEL_PTE_VALID)) {
++			kernDblmapPML4Index = (int)slot;
++		}
++	}
++#endif
+ 	doublemap_init((rand64 >> 8) & 0xFF);
+ 	idt64_remap();
+ 
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+index 4eb51a4..9df719f 100644
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -209,7 +209,13 @@ extern int      kernPhysPML4EntryCount;
+ /* 2 PML4s for KASAN to cover a maximum of 16 PML4s {PHYSMAP + BASEMENT + KVA} */
+ #define KERNEL_KASAN_PML4_LAST          (495) /* 511 - 16 */
+ #define KERNEL_KASAN_PML4_FIRST         (494) /* 511 - 17 */
++#if XNULINUX_X86
++/* hosted by Linux: in Linux's guard hole, where its randomized regions never go (i386_init.c) */
++extern int      kernDblmapPML4Index;
++#define KERNEL_DBLMAP_PML4_INDEX        (kernDblmapPML4Index)
++#else
+ #define KERNEL_DBLMAP_PML4_INDEX        (KERNEL_KASAN_PML4_FIRST - 1)
++#endif
+ #define KERNEL_PML4_COUNT               1
+ #define KERNEL_BASE                     (0ULL - (NBPML4 * KERNEL_PML4_COUNT))
+ #define KERNEL_BASEMENT                 (KERNEL_BASE - NBPML4)  /* Basement uses one PML4 entry */

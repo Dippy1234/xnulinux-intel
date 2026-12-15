@@ -1,0 +1,73 @@
+diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+index 89d9702..0d17d78 100644
+--- a/iokit/Kernel/IONVRAM.cpp
++++ b/iokit/Kernel/IONVRAM.cpp
+@@ -32,6 +32,9 @@
+ #include <AssertMacros.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IONVRAM.h>
++#if XNULINUX_X86
++extern "C" struct xnulinux_x86_host *xnulinux_host;
++#endif
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+@@ -1960,6 +1963,38 @@ IODTNVRAM::setPropertyWithGUIDAndName(const uuid_t guid, const char *name, OSObj
+ 
+ 	require_action(_format != nullptr, exit, (ret = kIOReturnNotReady, DEBUG_ERROR("Handler not initialized yet\n")));
+ 
++#if XNULINUX_X86
++	/*
++	 * Hosted by Linux, the store lives in memory and goes nowhere: every variable set goes to the log, which is how
++	 * the host sees what macOS records there (launchd's ignition failure keys, the panic log).
++	 */
++	if (xnulinux_host != NULL) {
++		OSData *d = OSDynamicCast(OSData, anObject);
++		OSString *str = OSDynamicCast(OSString, anObject);
++		OSNumber *num = OSDynamicCast(OSNumber, anObject);
++		uuid_string_t gs;
++
++		uuid_unparse(guid, gs);
++		if (d != NULL) {
++			const uint8_t *b = (const uint8_t *)d->getBytesNoCopy();
++			unsigned int n = d->getLength(), i;
++			char hex[2 * 48 + 1] = {}, txt[48 + 1] = {};
++
++			for (i = 0; i < n && i < 48; i++) {
++				snprintf(hex + 2 * i, 3, "%02x", b[i]);
++				txt[i] = (b[i] >= 0x20 && b[i] < 0x7f) ? (char)b[i] : '.';
++			}
++			kprintf("xnulinux: nvram %s:%s = %u bytes %s \"%s\"%s\n", gs, name, n, hex, txt, n > 48 ? " ..." : "");
++		} else if (str != NULL) {
++			kprintf("xnulinux: nvram %s:%s = \"%s\"\n", gs, name, str->getCStringNoCopy());
++		} else if (num != NULL) {
++			kprintf("xnulinux: nvram %s:%s = %llu\n", gs, name, num->unsigned64BitValue());
++		} else {
++			kprintf("xnulinux: nvram %s:%s = (%s)\n", gs, name, anObject ? anObject->getMetaClass()->getClassName() : "null");
++		}
++	}
++#endif
++
+ 	if (strncmp(name, kNVRAMClearTestVarKey, sizeof(kNVRAMClearTestVarKey)) == 0) {
+ 		ret = clearTestVars(guid);
+ 		goto exit;
+diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
+index 1d6b3aa..e709a6d 100644
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -835,6 +835,15 @@ IORegistryEntry::getProperty( const OSString * aKey) const
+ OSObject *
+ IORegistryEntry::getProperty( const char * aKey) const
+ {
++#if XNULINUX_X86
++	/*
++	 * Hosted by Linux, the device tree has /options from the start: AppleImage4 then takes its Intel ("cpl0") expert,
++	 * whose dump asks for a property it has no name for. A NULL name finds nothing instead of faulting in strnlen.
++	 */
++	if (aKey == NULL) {
++		return NULL;
++	}
++#endif
+ 	const OSSymbol * tmpKey = OSSymbol::withCString( aKey );
+ 	OSObject * obj = getProperty( tmpKey );
+ 

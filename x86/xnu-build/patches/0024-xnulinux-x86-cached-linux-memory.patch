@@ -1,0 +1,70 @@
+diff --git a/osfmk/i386/pmap_x86_common.c b/osfmk/i386/pmap_x86_common.c
+index d68b515..547438f 100644
+--- a/osfmk/i386/pmap_x86_common.c
++++ b/osfmk/i386/pmap_x86_common.c
+@@ -580,6 +580,29 @@ x86_filter_TLB_coherency_interrupts(boolean_t dofilter)
+ }
+ 
+ 
++#if XNULINUX_X86
++extern struct xnulinux_x86_host *xnulinux_host;
++#endif
++
++/*
++ * The cache attributes of a new mapping. Pages XNU does not manage are taken for a device's and mapped uncached. Hosted
++ * by Linux, they may be Linux's ordinary memory (the screen, the GPU's shared buffers): a mapping that asks for copyback
++ * by name gets it. A device's registers stay uncached even so, by their MTRR type.
++ */
++static inline pt_entry_t
++pmap_enter_cache_attributes(pmap_paddr_t pa, unsigned int flags, boolean_t is_ept)
++{
++#if XNULINUX_X86
++	if (xnulinux_host != NULL && !is_ept && last_managed_page != 0 &&
++	    (flags & VM_WIMG_MASK) == VM_WIMG_COPYBACK && !IS_MANAGED_PAGE(pa_index(pa))) {
++		return 0;
++	}
++#else
++	(void)flags;
++#endif
++	return pmap_get_cache_attributes(pa_index(pa), is_ept);
++}
++
+ /*
+  *	Insert the given physical page (p) at
+  *	the specified virtual address (v) in the
+@@ -843,7 +866,7 @@ Retry:
+ 			template |= INTEL_EPT_IPAT;
+ 		}
+ 
+-		template |= pmap_get_cache_attributes(pa_index(pa), is_ept);
++		template |= pmap_enter_cache_attributes(pa, flags, is_ept);
+ 
+ 		/*
+ 		 * We don't support passing VM_MEM_NOT_CACHEABLE flags for EPT PTEs
+@@ -1200,7 +1223,7 @@ dont_update_pte:
+ 	 * from the existing physical page attributes.
+ 	 */
+ 
+-	template |= pmap_get_cache_attributes(pa_index(pa), is_ept);
++	template |= pmap_enter_cache_attributes(pa, flags, is_ept);
+ 
+ 	/*
+ 	 * We don't support passing VM_MEM_NOT_CACHEABLE flags for EPT PTEs
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 79f983b..83ae51e 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -3686,6 +3686,13 @@ pmap_enter_object_options_check(
+ 	}
+ 	pmap_paddr_t physical_address = (pmap_paddr_t)ptoa(pn) + fault_phys_offset;
+ 
++#if XNULINUX_X86
++	/* A device pager's scattered pages: the pmap keeps no attributes for them, so tell it what the mapping asked for. */
++	if (obj->private && (obj->wimg_bits & VM_WIMG_MASK) == VM_WIMG_COPYBACK) {
++		flags |= VM_WIMG_COPYBACK;
++	}
++#endif
++
+ #if HAS_MTE
+ 	/*
+ 	 * By policy we sometimes decide to enter an MTE-capable object

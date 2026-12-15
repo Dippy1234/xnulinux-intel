@@ -1,0 +1,412 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index d669dac..8e7b21d 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -223,6 +223,27 @@ union cs_hash_union {
+ 	SHA384_CTX              sha384ctx;
+ };
+ 
++#if XNULINUX_X86
++extern int xnulinux_sha256(const void *data, size_t size, uint8_t digest[32]);  /* osfmk/i386/sha256_ni.c */
++#endif
++
++/* The digest of one run of bytes */
++static void
++cs_digest(struct cs_hash const *md, const void *data, size_t size, void *digest)
++{
++	union cs_hash_union ctx;
++
++#if XNULINUX_X86
++	if ((md->cs_type == CS_HASHTYPE_SHA256 || md->cs_type == CS_HASHTYPE_SHA256_TRUNCATED) &&
++	    xnulinux_sha256(data, size, digest)) {
++		return;
++	}
++#endif
++	md->cs_init(&ctx);
++	md->cs_update(&ctx, data, size);
++	md->cs_final(digest, &ctx);
++}
++
+ 
+ /*
+  * Choose among different hash algorithms.
+@@ -5865,11 +5886,102 @@ unsigned long cs_native4k_full_blocks = 0;
+ unsigned long cs_native4k_page_checks = 0;
+ unsigned long cs_native4k_ready_blobs = 0;
+ 
+-/* The original signed 16K hash authenticates the whole immutable input
+- * buffer first. Only then derive native-page digests from that same buffer.
++#define CS_NATIVE4K_CHUNK       (1024 * 1024)
++#define CS_NATIVE4K_HELPERS     7
++
++extern kern_return_t thread_terminate(thread_t thread);
++
++/* One file's blocks, handed out a chunk at a time to the threads that check them. */
++struct cs_native4k_job {
++	vnode_t vp;
++	struct cs_blob *blob;
++	kauth_cred_t cred;
++	uint8_t *hashes;
++	uint64_t limit;
++	_Atomic uint64_t next;
++	_Atomic int error;
++	_Atomic uint32_t helpers;
++};
++
++/* Until all is checked, or a block fails */
++static void
++cs_native4k_work(struct cs_native4k_job *job)
++{
++	struct cs_blob *blob = job->blob;
++	const CS_CodeDirectory *cd = blob->csb_cd;
++	const struct cs_hash *md = blob->csb_hashtype;
++	const char *lower = blob->csb_mem_kaddr;
++	const char *upper = lower + blob->csb_mem_size;
++	size_t size = (size_t)MIN((uint64_t)CS_NATIVE4K_CHUNK, (job->limit + 16383) & ~16383ULL);
++	uint8_t *buffer = kalloc_data(size, Z_WAITOK);
++	int error = buffer ? 0 : ENOMEM;
++	uint64_t chunk;
++
++	while (!error && !os_atomic_load(&job->error, relaxed) &&
++	    (chunk = os_atomic_add_orig(&job->next, size, relaxed)) < job->limit) {
++		size_t length = (size_t)MIN((uint64_t)size, job->limit - chunk);
++		int resid = 0;
++		off_t position;
++
++		if (os_add_overflow(blob->csb_base_offset, (off_t)chunk, &position)) {
++			error = EOVERFLOW;
++			break;
++		}
++		error = vn_rdwr(UIO_READ, job->vp, (caddr_t)buffer, (int)length, position,
++		    UIO_SYSSPACE, 0, job->cred, &resid, current_proc());
++		if (error || resid) {
++			error = error ? error : EIO;
++			break;
++		}
++		for (size_t at = 0; at < length; at += 16384) {
++			size_t block = MIN((size_t)16384, length - at);
++			uint8_t digest[CS_HASH_MAX_SIZE];
++			const uint8_t *expected = hashes(cd, (uint32_t)((chunk + at) >> 14), md->cs_size, lower, upper);
++
++			if (expected == NULL) {
++				error = EBADEXEC;
++				break;
++			}
++			cs_digest(md, buffer + at, block, digest);
++			if (bcmp(expected, digest, md->cs_size)) {
++				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
++				error = EBADEXEC;
++				break;
++			}
++			os_atomic_inc(&cs_native4k_full_blocks, relaxed);
++			for (size_t sub = 0; sub < block; sub += PAGE_SIZE) {
++				cs_digest(md, buffer + at + sub, MIN((size_t)PAGE_SIZE, block - sub), digest);
++				memcpy(job->hashes + ((chunk + at + sub) >> PAGE_SHIFT) * md->cs_size, digest, md->cs_size);
++			}
++		}
++	}
++	if (error) {
++		os_atomic_cmpxchg(&job->error, 0, error, relaxed);
++	}
++	if (buffer) {
++		kfree_data(buffer, size);
++	}
++}
++
++static void
++cs_native4k_helper(void *arg, __unused wait_result_t wait)
++{
++	struct cs_native4k_job *job = arg;
++
++	cs_native4k_work(job);
++	if (os_atomic_dec(&job->helpers, release) == 0) {
++		thread_wakeup((event_t)job);            /* (the address only: the job may be gone) */
++	}
++	thread_terminate(current_thread());
++	__builtin_unreachable();
++}
++
++/* The original signed 16K hash authenticates each block of the immutable input
++ * first. Only then derive native-page digests from that same buffer.
+  * Publish nothing until every original block has passed, and make the
+  * derived array readonly before its owning RO cs_blob can become visible.
+  * VM fault validation consequently performs no vnode I/O under object locks.
++ * A large file (the shared cache: gigabytes) is checked by several threads.
+  */
+ __attribute__((noinline))
+ static int
+@@ -5879,8 +5991,7 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	const struct cs_hash *md = blob->csb_hashtype;
+ 	vm_offset_t storage = 0;
+ 	vm_size_t allocation = 0, count = 0;
+-	uint8_t *buffer = NULL;
+-	uint64_t limit, offset;
++	uint64_t limit;
+ 	int error = EBADEXEC;
+ 	kern_return_t kr;
+ 
+@@ -5910,49 +6021,31 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	if (kr != KERN_SUCCESS) {
+ 		return ENOMEM;
+ 	}
+-	buffer = kalloc_data(16384, Z_WAITOK);
+-	for (offset = 0; offset < limit; offset += 16384) {
+-		union cs_hash_union ctx;
+-		uint8_t digest[CS_HASH_MAX_SIZE];
+-		const uint8_t *expected;
+-		const char *lower = blob->csb_mem_kaddr;
+-		const char *upper = lower + blob->csb_mem_size;
+-		size_t length = MIN((uint64_t)16384, limit - offset);
+-		int resid = 0;
+-		off_t position;
+-		if (os_add_overflow(blob->csb_base_offset, (off_t)offset, &position)) {
+-			error = EOVERFLOW;
+-			goto out;
+-		}
+-		error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)length, position,
+-		    UIO_SYSSPACE, 0, vfs_context_ucred(vfs_context_current()),
+-		    &resid, current_proc());
+-		if (error || resid) {
+-			error = error ? error : EIO;
+-			goto out;
+-		}
+-		expected = hashes(cd, (uint32_t)(offset >> 14), md->cs_size, lower, upper);
+-		if (expected == NULL) {
+-			error = EBADEXEC;
+-			goto out;
+-		}
+-		md->cs_init(&ctx);
+-		md->cs_update(&ctx, buffer, length);
+-		md->cs_final(digest, &ctx);
+-		if (bcmp(expected, digest, md->cs_size)) {
+-			os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+-			error = EBADEXEC;
+-			goto out;
++	struct cs_native4k_job job = {
++		.vp = vp, .blob = blob, .cred = vfs_context_ucred(vfs_context_current()),
++		.hashes = (uint8_t *)storage, .limit = limit,
++	};
++	for (int i = 0; i < CS_NATIVE4K_HELPERS && (uint64_t)i * CS_NATIVE4K_CHUNK * 4 + CS_NATIVE4K_CHUNK * 4 <= limit; i++) {
++		thread_t helper;
++		os_atomic_inc(&job.helpers, relaxed);
++		if (kernel_thread_start(cs_native4k_helper, &job, &helper) != KERN_SUCCESS) {
++			os_atomic_dec(&job.helpers, relaxed);
++			break;
+ 		}
+-		os_atomic_inc(&cs_native4k_full_blocks, relaxed);
+-		for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
+-			size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
+-			vm_size_t index = (offset + sub) >> PAGE_SHIFT;
+-			md->cs_init(&ctx);
+-			md->cs_update(&ctx, buffer + sub, bytes);
+-			md->cs_final(digest, &ctx);
+-			memcpy((void *)(storage + index * md->cs_size), digest, md->cs_size);
++		thread_deallocate(helper);
++	}
++	cs_native4k_work(&job);
++	for (;;) {
++		assert_wait((event_t)&job, THREAD_UNINT);
++		if (os_atomic_load(&job.helpers, acquire) == 0) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
+ 		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	error = os_atomic_load(&job.error, relaxed);
++	if (error) {
++		goto out;
+ 	}
+ 	kr = mach_vm_protect(kernel_map, storage, allocation, TRUE, VM_PROT_READ);
+ 	if (kr != KERN_SUCCESS) {
+@@ -5966,7 +6059,6 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	os_atomic_inc(&cs_native4k_ready_blobs, relaxed);
+ 	error = 0;
+ out:
+-	kfree_data(buffer, 16384);
+ 	if (storage) {
+ 		kmem_free(kernel_map, storage, allocation);
+ 	}
+@@ -6109,9 +6201,8 @@ cs_validate_hash(
+ 			*tainted |= CS_VALIDATE_NX;
+ 		}
+ 
+-		hashtype->cs_init(&mdctx);
+-
+ 		if (blob->csb_hash_firstlevel_pageshift) {
++			hashtype->cs_init(&mdctx);
+ 			const unsigned char *partial_data = (const unsigned char *)data;
+ 			size_t i;
+ 			for (i = 0; i < size;) {
+@@ -6128,10 +6219,10 @@ cs_validate_hash(
+ 				partial_data = partial_data + partial_size;
+ 				i += partial_size;
+ 			}
++			hashtype->cs_final(actual_hash, &mdctx);
+ 		} else {
+-			hashtype->cs_update(&mdctx, data, size);
++			cs_digest(hashtype, data, size, actual_hash);
+ 		}
+-		hashtype->cs_final(actual_hash, &mdctx);
+ 
+ 		asha1 = (const uint32_t *) actual_hash;
+ 		esha1 = (const uint32_t *) expected_hash;
+diff --git a/osfmk/conf/files.x86_64 b/osfmk/conf/files.x86_64
+index 6ec2ffc..f3b1ac3 100644
+--- a/osfmk/conf/files.x86_64
++++ b/osfmk/conf/files.x86_64
+@@ -64,6 +64,7 @@ osfmk/i386/rtclock.c		standard
+ osfmk/i386/rtclock_native.c	standard
+ osfmk/i386/trap.c		standard
+ osfmk/i386/sse_align.c		standard
++osfmk/i386/sha256_ni.c		standard
+ osfmk/i386/trap_native.c	standard
+ osfmk/i386/user_ldt.c		standard
+ osfmk/i386/Diagnostics.c	standard
+diff --git a/osfmk/i386/sha256_ni.c b/osfmk/i386/sha256_ni.c
+new file mode 100644
+index 0000000..9d4616f
+--- /dev/null
++++ b/osfmk/i386/sha256_ni.c
+@@ -0,0 +1,142 @@
++/*
++ * SHA-256 with the CPU's SHA instructions, for the hosted kernel's page checks (bsd/kern/ubc_subr.c): about three times
++ * as fast as the kernel's general code.
++ */
++#if XNULINUX_X86
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <string.h>
++#include <i386/cpuid.h>
++#include <kern/cpu_number.h>
++#include <kern/cpu_data.h>
++#include <i386/proc_reg.h>
++#include <i386/machine_routines.h>
++
++typedef int v4si __attribute__((vector_size(16)));
++typedef char v16qi __attribute__((vector_size(16)));
++typedef long long v2di __attribute__((vector_size(16), aligned(1)));
++
++#define NI __attribute__((target("sha,sse4.1,ssse3")))
++
++static const uint32_t K[64] __attribute__((aligned(16))) = {
++	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
++};
++
++NI __attribute__((noinline)) static void
++blocks(uint32_t h[8], const uint8_t *p, size_t n)
++{
++	const v16qi swap = { 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12 };
++	v4si abef = { (int)h[5], (int)h[4], (int)h[1], (int)h[0] }, cdgh = { (int)h[7], (int)h[6], (int)h[3], (int)h[2] };
++
++	for (; n; n--, p += 64) {
++		v4si a = abef, c = cdgh, w[4];
++
++		for (int i = 0; i < 4; i++) {
++			w[i] = (v4si)__builtin_ia32_pshufb128((v16qi)*(const v2di *)(const void *)(p + 16 * i), swap);
++		}
++		for (int i = 0; i < 16; i++) {
++			v4si k = w[i & 3] + *(const v4si *)(const void *)&K[4 * i];
++
++			cdgh = __builtin_ia32_sha256rnds2(cdgh, abef, k);
++			abef = __builtin_ia32_sha256rnds2(abef, cdgh, __builtin_shufflevector(k, k, 2, 3, 2, 3));
++			if (i < 12) {                   /* the words of four rounds later */
++				v4si w2 = w[(i + 2) & 3], w3 = w[(i + 3) & 3];
++				v4si t = __builtin_ia32_sha256msg1(w[i & 3], w[(i + 1) & 3]);
++
++				t += __builtin_shufflevector(w2, w3, 1, 2, 3, 4);       /* w[t-7] */
++				w[i & 3] = __builtin_ia32_sha256msg2(t, w3);
++			}
++		}
++		abef += a;
++		cdgh += c;
++	}
++	h[0] = (uint32_t)abef[3]; h[1] = (uint32_t)abef[2]; h[4] = (uint32_t)abef[1]; h[5] = (uint32_t)abef[0];
++	h[2] = (uint32_t)cdgh[3]; h[3] = (uint32_t)cdgh[2]; h[6] = (uint32_t)cdgh[1]; h[7] = (uint32_t)cdgh[0];
++}
++
++/*
++ * The vector registers hold this thread's user values, which are put back; an interrupt that uses them saves them first.
++ * With CR0.TS set they hold nothing of this thread's. A use would trap, to give it a save area, which cannot be allocated
++ * here, so TS is cleared meanwhile, with interrupts off: the way out of an interrupt sets TS again from the thread's save
++ * area, and the registers would be lost. No other thread runs on this CPU until a page at most is done: a few us.
++ */
++static void
++blocks_guarded(uint32_t h[8], const uint8_t *p, size_t n)
++{
++	uint8_t saved[16 * 16] __attribute__((aligned(16)));
++
++	while (n) {
++		size_t some = n < 64 ? n : 64;
++		bool unused;
++		boolean_t intr = FALSE;
++
++		disable_preemption();
++		unused = (get_cr0() & CR0_TS) != 0;
++		if (unused) {
++			intr = ml_set_interrupts_enabled(FALSE);
++			clear_ts();
++		} else {
++			__asm__ volatile (
++                    "movdqa %%xmm0, 0(%0)\n movdqa %%xmm1, 16(%0)\n movdqa %%xmm2, 32(%0)\n movdqa %%xmm3, 48(%0)\n"
++                    "movdqa %%xmm4, 64(%0)\n movdqa %%xmm5, 80(%0)\n movdqa %%xmm6, 96(%0)\n movdqa %%xmm7, 112(%0)\n"
++                    "movdqa %%xmm8, 128(%0)\n movdqa %%xmm9, 144(%0)\n movdqa %%xmm10, 160(%0)\n movdqa %%xmm11, 176(%0)\n"
++                    "movdqa %%xmm12, 192(%0)\n movdqa %%xmm13, 208(%0)\n movdqa %%xmm14, 224(%0)\n movdqa %%xmm15, 240(%0)\n"
++                    : : "r" (saved) : "memory");
++		}
++		blocks(h, p, some);
++		if (unused) {
++			set_ts();
++			ml_set_interrupts_enabled(intr);
++		} else {
++			__asm__ volatile (
++                    "movdqa 0(%0), %%xmm0\n movdqa 16(%0), %%xmm1\n movdqa 32(%0), %%xmm2\n movdqa 48(%0), %%xmm3\n"
++                    "movdqa 64(%0), %%xmm4\n movdqa 80(%0), %%xmm5\n movdqa 96(%0), %%xmm6\n movdqa 112(%0), %%xmm7\n"
++                    "movdqa 128(%0), %%xmm8\n movdqa 144(%0), %%xmm9\n movdqa 160(%0), %%xmm10\n movdqa 176(%0), %%xmm11\n"
++                    "movdqa 192(%0), %%xmm12\n movdqa 208(%0), %%xmm13\n movdqa 224(%0), %%xmm14\n movdqa 240(%0), %%xmm15\n"
++                    : : "r" (saved) : "memory");
++		}
++		enable_preemption();
++		p += 64 * some;
++		n -= some;
++	}
++}
++
++/* The SHA-256 digest of `size` bytes; 0: this CPU has no SHA instructions, nothing is written. */
++int
++xnulinux_sha256(const void *data, size_t size, uint8_t digest[32])
++{
++	static int have = -1;
++	uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
++	uint8_t last[128] = { 0 };
++	size_t whole = size / 64, rest = size % 64, pad = rest < 56 ? 64 : 128;
++
++	if (have < 0) {
++		uint32_t reg[4] = { 7, 0, 0, 0 };
++
++		cpuid(reg);
++		have = (reg[ebx] >> 29) & 1;
++	}
++	if (!have) {
++		return 0;
++	}
++	blocks_guarded(h, data, whole);
++	memcpy(last, (const uint8_t *)data + 64 * whole, rest);
++	last[rest] = 0x80;
++	for (int i = 0; i < 8; i++) {
++		last[pad - 1 - i] = (uint8_t)(((uint64_t)size * 8) >> (8 * i));
++	}
++	blocks_guarded(h, last, pad / 64);
++	for (int i = 0; i < 32; i++) {
++		digest[i] = (uint8_t)(h[i / 4] >> (24 - 8 * (i % 4)));
++	}
++	return 1;
++}
++#endif

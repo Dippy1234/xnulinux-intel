@@ -71,8 +71,17 @@ test and a Metal compute kernel read back correct results and WindowServer compo
   (`VK_LUNARG_direct_driver_loading`, lavapipe is not loaded with Venus), the bridge's user client sits on the Metal
   accelerator service (the sandbox's `system-graphics` rule), and `newBufferWithBytesNoCopy` buffers, copied because
   Venus has no `VK_EXT_external_memory_host`, are synced from the caller's memory before each submission.
-- Open: those copies (up to the 33 MB wallpaper per submission) and the IOSurface copies to and from GPU memory each
-  frame (2-5 ms at 1080p-1440p, measured on the host): host-memory import and IOSurfaces backed by bridge blobs.
+- On x86_64, IOSurfaces are drawn and sampled where they lie: `XnuDrm` wires the process's pages (`XNUDRM_GUEST_BLOB`), `fki`
+  exports them as a dma-buf (`fki-ko/fki_foreign.c`), virglrenderer imports that, and Venus offers
+  `VK_EXT_external_memory_host` on it (`gpu/venus/patches/0011`). Memory of the foreign kernel goes back to Linux only once
+  no driver holds any of it, so `fki` can stay in use for a moment after `xnu86` is unloaded. `XNUDRM_NO_GUEST_BLOB=1` for
+  `xnudrmd` refuses such resources, and the plugin copies as before. Seen so far: the login window in QEMU on
+  lavapipe. In a Linux test of the same import on Intel graphics a 3520x1980 frame took 14.5-16 ms against 19-24 ms with
+  copies; small windows did not gain.
+- A Venus library for x86_64 macOS linked with LLVM's lld needs its pointers to absent functions (absolute 0) taken out of
+  the chained fixups: lld rebases them to the library's start, and the Vulkan loader then calls that address.
+- Open: on arm64 those copies (up to the 33 MB wallpaper per submission) and the IOSurface copies to and from GPU memory
+  each frame (2-5 ms at 1080p-1440p, measured on the host) remain.
 
 ## 6. Performance
 

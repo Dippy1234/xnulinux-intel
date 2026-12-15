@@ -1,0 +1,417 @@
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+index ab30d3e..e4e67b6 100644
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -69,6 +69,7 @@
+ 
+ #define __APPLE_API_PRIVATE 1
+ #define __APPLE_API_UNSTABLE 1
++#include <xnulinux_x86/xnulinux_x86_host.h>
+ #include <kern/debug.h>
+ 
+ #include <mach/i386/vm_param.h>
+@@ -418,6 +419,16 @@ efi_init(void)
+ {
+ 	boot_args *args = (boot_args *)PE_state.bootArgs;
+ 
++#if XNULINUX_X86
++	{
++		/* hosted: Linux keeps EFI's runtime services and system table; there are none for XNU */
++		extern struct xnulinux_x86_host *xnulinux_host;
++		if (xnulinux_host != NULL) {
++			kprintf("xnulinux: no EFI runtime services (Linux has them)\n");
++			return;
++		}
++	}
++#endif
+ 	kprintf("Initializing EFI runtime services\n");
+ 
+ 	do {
+@@ -611,6 +622,15 @@ machine_init(void)
+ 	is_clock_configured = TRUE;
+ 
+ #if CONFIG_MTRR
++#if XNULINUX_X86
++	/*
++	 * hosted: the MTRRs and the PAT are Linux's (shared by both worlds on this CPU), so XNU leaves them
++	 * as they are; with Linux's PAT, XNU's write-combining (PA6) is uncached-minus.
++	 */
++	extern struct xnulinux_x86_host *xnulinux_host;
++	if (xnulinux_host == NULL)
++#endif
++	{
+ 	/*
+ 	 * Initialize MTRR from boot processor.
+ 	 */
+@@ -620,6 +640,7 @@ machine_init(void)
+ 	 * Set up PAT for boot processor.
+ 	 */
+ 	pat_init();
++	}
+ #endif
+ 
+ 	/*
+@@ -646,6 +667,18 @@ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+ {
++#if XNULINUX_X86
++	{
++		/* hosted: there is no machine to halt or reset; hand the log and the CPU back to Linux */
++		extern struct xnulinux_x86_host *xnulinux_host;
++		extern void panic_spin_forever(void) __dead2;
++
++		if (xnulinux_host != NULL) {
++			printf(reboot ? "MACH Reboot (hosted: back to Linux)\n" : "CPU halted (hosted: back to Linux)\n");
++			panic_spin_forever();
++		}
++	}
++#endif
+ 	if (reboot) {
+ 		printf("MACH Reboot\n");
+ 		PEHaltRestart( kPERestartCPU );
+diff --git a/osfmk/i386/lapic.h b/osfmk/i386/lapic.h
+index 1c5f037..287fc28 100644
+--- a/osfmk/i386/lapic.h
++++ b/osfmk/i386/lapic.h
+@@ -310,9 +310,21 @@ lapic_set_timer_func(i386_intr_func_t func)
+ /* We don't support dynamic adjustment of the LAPIC timer base vector here
+  * it's effectively incompletely supported elsewhere as well.
+  */
++#if XNULINUX_X86
++extern void lapic_set_tsc_deadline_timer(uint64_t deadline);
++struct xnulinux_x86_host;
++extern struct xnulinux_x86_host *xnulinux_host;
++#endif
+ static inline void
+ lapic_timer_swi(void)
+ {
++#if XNULINUX_X86
++	/* hosted: vector 0xdd is Linux's to give; the timer, due now, comes from the host */
++	if (xnulinux_host != NULL) {
++		lapic_set_tsc_deadline_timer(__builtin_ia32_rdtsc());
++		return;
++	}
++#endif
+ 	__asm__ __volatile__ ("int %0" :: "i"(LAPIC_DEFAULT_INTERRUPT_BASE + LAPIC_TIMER_INTERRUPT):"memory");
+ }
+ 
+diff --git a/osfmk/i386/lapic_native.c b/osfmk/i386/lapic_native.c
+index 186f466..dd89a8d 100644
+--- a/osfmk/i386/lapic_native.c
++++ b/osfmk/i386/lapic_native.c
+@@ -69,6 +69,89 @@
+ 
+ lapic_ops_table_t       *lapic_ops;     /* Lapic operations switch */
+ 
++#if XNULINUX_X86
++#include <xnulinux_x86/xnulinux_x86_host.h>
++extern struct xnulinux_x86_host *xnulinux_host;
++#define XNULINUX_HOSTED (xnulinux_host != NULL)
++
++/*
++ * Hosted by Linux: the CPU's local APIC is Linux's, so XNU gets one in memory. Its registers keep what XNU
++ * writes; the timer (one-shot count or TSC deadline) and the ICR go to the host. One CPU for now (4f: per CPU).
++ */
++static uint32_t hosted_lapic[0x40];
++static uint64_t hosted_lapic_deadline, hosted_lapic_icr;
++
++static void
++hosted_lapic_set_deadline(uint64_t deadline)
++{
++	hosted_lapic_deadline = deadline;
++	xnulinux_host->set_timer(deadline);
++}
++
++static void
++hosted_lapic_init(void)
++{
++}
++
++static uint32_t
++hosted_lapic_read(lapic_register_t reg)
++{
++	if (reg == TIMER_CURRENT_COUNT || (unsigned)reg >= 0x40) {
++		return 0;
++	}
++	return hosted_lapic[reg];
++}
++
++static void
++hosted_lapic_write(lapic_register_t reg, uint32_t value)
++{
++	static const uint8_t divide[8] = { 2, 4, 8, 16, 32, 64, 128, 1 };
++	uint32_t d;
++
++	switch (reg) {
++	case EOI:
++		return;
++	case ERROR_STATUS:
++		hosted_lapic[ERROR_STATUS] = 0;
++		return;
++	case TIMER_INITIAL_COUNT:
++		/* the bus clock is the TSC's (tsc_init, hosted) */
++		hosted_lapic[reg] = value;
++		d = hosted_lapic[TIMER_DIVIDE_CONFIG];
++		hosted_lapic_set_deadline(value == 0 ? 0 :
++		    rdtsc64() + (uint64_t)value * divide[(d & 3) | ((d >> 1) & 4)]);
++		return;
++	default:
++		if ((unsigned)reg < 0x40) {
++			hosted_lapic[reg] = value;
++		}
++	}
++}
++
++static uint64_t
++hosted_lapic_read_icr(void)
++{
++	return hosted_lapic_icr;
++}
++
++static void
++hosted_lapic_write_icr(uint32_t dst, uint32_t cmd)
++{
++	hosted_lapic_icr = ((uint64_t)dst << 32) | (cmd & ~LAPIC_ICR_DS_PENDING);
++	xnulinux_host->send_ipi(dst, cmd);
++}
++
++static lapic_ops_table_t hosted_lapic_ops = {
++	hosted_lapic_init,
++	hosted_lapic_read,
++	hosted_lapic_write,
++	hosted_lapic_read_icr,
++	hosted_lapic_write_icr
++};
++#else
++#define XNULINUX_HOSTED false
++#endif
++
+ static vm_map_offset_t  lapic_pbase;    /* Physical base memory-mapped regs */
+ static vm_offset_t      lapic_vbase;    /* Virtual base memory-mapped regs */
+ 
+@@ -276,6 +359,11 @@ lapic_safe_apicid(void)
+ 	uint32_t        hi;
+ 	boolean_t       is_lapic_enabled, is_local_x2apic;
+ 
++#if XNULINUX_X86
++	if (XNULINUX_HOSTED) {
++		return (hosted_lapic[ID] >> LAPIC_ID_SHIFT) & LAPIC_ID_MASK;
++	}
++#endif
+ 	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+ 	is_lapic_enabled  = (lo & MSR_IA32_APIC_BASE_ENABLE) != 0;
+ 	is_local_x2apic   = (lo & MSR_IA32_APIC_BASE_EXTENDED) != 0;
+@@ -299,6 +387,9 @@ lapic_reinit(bool for_wake)
+ 	boolean_t       is_lapic_enabled;
+ 	boolean_t       is_local_x2apic;
+ 
++	if (XNULINUX_HOSTED) {
++		return;
++	}
+ 	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+ 	is_boot_processor = (lo & MSR_IA32_APIC_BASE_BSP) != 0;
+ 	is_lapic_enabled  = (lo & MSR_IA32_APIC_BASE_ENABLE) != 0;
+@@ -372,6 +463,24 @@ lapic_init(void)
+ 	boolean_t       is_boot_processor;
+ 	boolean_t       is_lapic_enabled;
+ 
++#if XNULINUX_X86
++	if (XNULINUX_HOSTED) {
++		is_x2apic = FALSE;
++		lapic_pbase = 0;
++		lapic_ops = &hosted_lapic_ops;
++		hosted_lapic[ID] = 0;
++		hosted_lapic[VERSION] = 0x14 | (6 << 16);
++		hosted_lapic[SVR] = LAPIC_VECTOR(SPURIOUS);
++		hosted_lapic[LVT_TIMER] = hosted_lapic[LVT_THERMAL] = hosted_lapic[LVT_PERFCNT] = LAPIC_LVT_MASKED;
++		hosted_lapic[LVT_LINT0] = hosted_lapic[LVT_LINT1] = hosted_lapic[LVT_ERROR] = LAPIC_LVT_MASKED;
++		hosted_lapic[LVT_CMCI] = LAPIC_LVT_MASKED;
++		lapic_cpu_map_init();
++		lapic_cpu_map(lapic_safe_apicid(), 0);
++		current_cpu_datap()->cpu_phys_number = cpu_to_lapic[0];
++		kprintf("xnulinux: the local APIC is Linux's; XNU's is in memory, its timer and IPIs go to the host\n");
++		return;
++	}
++#endif
+ 	/* Examine the local APIC state */
+ 	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+ 	is_boot_processor = (lo & MSR_IA32_APIC_BASE_BSP) != 0;
+@@ -797,6 +906,12 @@ lapic_set_timer_fast(
+ void
+ lapic_set_tsc_deadline_timer(uint64_t deadline)
+ {
++#if XNULINUX_X86
++	if (XNULINUX_HOSTED) {
++		hosted_lapic_set_deadline(deadline);
++		return;
++	}
++#endif
+ 	/* Don't bother disarming: wrmsr64(MSR_IA32_TSC_DEADLINE, 0); */
+ 	wrmsr64(MSR_IA32_TSC_DEADLINE, deadline);
+ }
+@@ -804,6 +919,11 @@ lapic_set_tsc_deadline_timer(uint64_t deadline)
+ uint64_t
+ lapic_get_tsc_deadline_timer(void)
+ {
++#if XNULINUX_X86
++	if (XNULINUX_HOSTED) {
++		return hosted_lapic_deadline;
++	}
++#endif
+ 	return rdmsr64(MSR_IA32_TSC_DEADLINE);
+ }
+ 
+@@ -1165,7 +1285,7 @@ lapic_disable_timer(void)
+ 	 */
+ 	lvt_timer = LAPIC_READ(LVT_TIMER);
+ 	if (lvt_timer & LAPIC_LVT_TSC_DEADLINE) {
+-		wrmsr64(MSR_IA32_TSC_DEADLINE, 0);
++		lapic_set_tsc_deadline_timer(0);
+ 	} else {
+ 		LAPIC_WRITE(LVT_TIMER, lvt_timer | LAPIC_LVT_MASKED);
+ 		LAPIC_WRITE(TIMER_INITIAL_COUNT, 0);
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index d7e433d..55e0350 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <xnulinux_x86/xnulinux_x86_host.h>
+ #include <i386/machine_routines.h>
+ #include <i386/cpuid.h>
+ #include <i386/fpu.h>
+@@ -1183,6 +1184,16 @@ ml_cpu_set_ldt(int selector)
+ 	    current_cpu_datap()->cpu_ldt == KERNEL_LDT) {
+ 		return;
+ 	}
++#if XNULINUX_X86
++	{
++		/* hosted: LDTR stays Linux's (none); XNU's LDTs are not in Linux's GDT */
++		extern struct xnulinux_x86_host *xnulinux_host;
++		if (xnulinux_host != NULL) {
++			current_cpu_datap()->cpu_ldt = selector;
++			return;
++		}
++	}
++#endif
+ 
+ 	lldt(selector);
+ 	current_cpu_datap()->cpu_ldt = selector;
+diff --git a/osfmk/i386/mp_native.c b/osfmk/i386/mp_native.c
+index 78796d3..f7d2ef1 100644
+--- a/osfmk/i386/mp_native.c
++++ b/osfmk/i386/mp_native.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <xnulinux_x86/xnulinux_x86_host.h>
+ #include <mach/vm_types.h>
+ #include <i386/acpi.h> /* install_real_mode_bootstrap */
+ #include <i386/mp.h>
+@@ -63,6 +64,15 @@ i386_smp_init(int nmi_vector, i386_intr_func_t nmi_handler, int ipi_vector, i386
+ 	lapic_set_intr_func(nmi_vector, nmi_handler);
+ 	lapic_set_intr_func(ipi_vector, ipi_handler);
+ 
++#if XNULINUX_X86
++	{
++		/* hosted: no INIT/SIPI trampoline at physical 0x2000 (that page is Linux's); 4f starts CPUs through the host */
++		extern struct xnulinux_x86_host *xnulinux_host;
++		if (xnulinux_host != NULL) {
++			return TRUE;
++		}
++	}
++#endif
+ 	install_real_mode_bootstrap(slave_pstart);
+ 
+ 	return TRUE;
+diff --git a/osfmk/i386/rtclock_native.c b/osfmk/i386/rtclock_native.c
+index baaa904..8a8d991 100644
+--- a/osfmk/i386/rtclock_native.c
++++ b/osfmk/i386/rtclock_native.c
+@@ -30,6 +30,7 @@
+  */
+ 
+ 
++#include <xnulinux_x86/xnulinux_x86_host.h>
+ #include <mach/mach_types.h>
+ 
+ #include <architecture/i386/pio.h>
+@@ -176,6 +177,15 @@ rtc_timer_init(void)
+ 		    TSC_deadline_timer ? "and" : "but not");
+ 	}
+ 
++#if XNULINUX_X86
++	{
++		/* hosted: XNU's local APIC is the host's, whose timer takes TSC deadlines whatever the CPU has */
++		extern struct xnulinux_x86_host *xnulinux_host;
++		if (xnulinux_host != NULL) {
++			TSC_deadline_timer = 1;
++		}
++	}
++#endif
+ 	if (TSC_deadline_timer) {
+ 		rtc_timer = &rtc_timer_tsc_deadline;
+ 		rtc_decrementer_max = UINT64_MAX;       /* effectively none */
+diff --git a/osfmk/i386/seg.h b/osfmk/i386/seg.h
+index eed6640..df721b0 100644
+--- a/osfmk/i386/seg.h
++++ b/osfmk/i386/seg.h
+@@ -270,6 +270,25 @@ __END_DECLS
+ /*
+  * Kernel descriptors for MACH - 64-bit flat address space.
+  */
++#if XNULINUX_X86
++/*
++ * Hosted by Linux, XNU runs on Linux's GDT (and Linux's IA32_STAR: syscall and sysret land on Linux's selectors),
++ * so its selectors are Linux's (arch/x86/include/asm/segment.h, 64-bit). XNU's own table keeps the same layout; the
++ * LDTs and the 32-bit data segment, which XNU does not load when hosted, sit past Linux's TSS.
++ */
++#define KERNEL32_CS     0x08            /* 1:  __KERNEL32_CS */
++#define SYSENTER_CS     0x0b            /*     U32 sysenter pseudo-segment */
++#define KERNEL64_CS     0x10            /* 2:  __KERNEL_CS */
++#define KERNEL64_SS     0x18            /* 3:  __KERNEL_DS: KERNEL64_CS+8 for syscall */
++#define USER_CS         0x23            /* 4:  __USER32_CS */
++#define USER_DS         0x2b            /* 5:  __USER_DS: USER_CS+8 for sysret */
++#define USER64_CS       0x33            /* 6:  __USER_CS: USER_CS+16 for sysret */
++#define USER64_DS       USER_DS         /*     U64 data pseudo-segment */
++#define KERNEL_TSS      0x40            /* 8:  GDT_ENTRY_TSS (9: its other 8 bytes) */
++#define KERNEL_LDT      0x50            /* 10: (11: its other 8 bytes) */
++#define USER_LDT        0x60            /* 12: (13: its other 8 bytes) */
++#define KERNEL_DS       0x70            /* 14: 32-bit kernel data */
++#else
+ #define KERNEL64_CS     0x08            /* 1:  K64 code */
+ #define SYSENTER_CS     0x0b            /*     U32 sysenter pseudo-segment */
+ #define KERNEL64_SS     0x10            /* 2:  KERNEL64_CS+8 for syscall */
+@@ -285,6 +304,7 @@ __END_DECLS
+ #define USER_LDT        0x58            /* 11: */
+                                         /* 12: other 8 bytes of USER_LDT */
+ #define KERNEL_DS       0x68            /* 13: 32-bit kernel data */
++#endif /* XNULINUX_X86 */
+ 
+ 
+ #define SYSENTER_TF_CS  (USER_CS|0x10000)
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 44b993c..8660b49 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -375,6 +375,16 @@ random_cpu_init(int cpu)
+ __mockable void
+ read_random(void * buffer, u_int numbytes)
+ {
++#if XNULINUX_X86
++	/*
++	 * A bare hosted kernel has no corecrypto kext (yet) to install the kernel PRNG: until one does, the early
++	 * DRBG (seeded from the boot args' entropy and RDRAND) serves.
++	 */
++	if (__improbable(!prng_ready)) {
++		read_erandom(buffer, numbytes);
++		return;
++	}
++#endif
+ 	prng_funcs.refresh(prng_ctx);
+ 	read_random_generate(buffer, numbytes);
+ }

@@ -1,0 +1,93 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index a995911..8552321 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -388,10 +388,12 @@ pal_preemption_assert(void)
+ 
+ /*
+  * Hosted by Linux: the disk behind XnuDisk (kexts/XnuDisk), with the arm64 port's interface (linux64_disk_*), through
+- * the host. Data moves through the host's buffer, which both worlds see; one request at a time.
++ * the host. Data moves through the host's buffers, which both worlds see; as many requests at a time as it has.
+  */
++#define XNULINUX_DISK_SLOTS     8
+ static LCK_GRP_DECLARE(xnulinux_disk_grp, "xnulinux_disk");
+ static LCK_MTX_DECLARE(xnulinux_disk_lock, &xnulinux_disk_grp);
++static uint32_t xnulinux_disk_used;     /* the slots in use, a bit each */
+ static LCK_MTX_DECLARE(xnulinux_flush_lock, &xnulinux_disk_grp);
+ 
+ /*
+@@ -437,13 +439,15 @@ xnulinux_disk_result(unsigned long long op)
+  * know this (-EINVAL), disk_io(op) as before.
+  */
+ static long long
+-xnulinux_disk_request(int op, unsigned long long length, unsigned long long offset)
++xnulinux_disk_request(int op, unsigned int slot, unsigned long long length, unsigned long long offset)
+ {
++	int in = (int)(slot << XNULINUX_X86_DISK_SLOT_SHIFT);
++
+ 	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0 ||
+-	    xnulinux_host->disk_io(8 + op, length, offset) != 0) {
+-		return xnulinux_host->disk_io(op, length, offset);
++	    xnulinux_host->disk_io(in | (8 + op), length, offset) != 0) {
++		return xnulinux_host->disk_io(in | op, length, offset);
+ 	}
+-	return xnulinux_wait_for_host(xnulinux_disk_result, op == 2 ? 17 : 16);
++	return xnulinux_wait_for_host(xnulinux_disk_result, (unsigned int)in | (op == 2 ? 17 : 16));
+ }
+ 
+ uint64_t linux64_disk_size(void);
+@@ -460,30 +464,42 @@ long
+ linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset)
+ {
+ 	unsigned long done = 0;
++	unsigned int slots, slot;
++	char *bounce;
+ 
+ 	if (linux64_disk_size() == 0) {
+ 		return -1;
+ 	}
++	slots = xnulinux_host->version >= 13 ? (unsigned int)MIN(xnulinux_host->disk_slots, XNULINUX_DISK_SLOTS) : 1;
+ 	lck_mtx_lock(&xnulinux_disk_lock);
++	while ((slot = (unsigned int)__builtin_ctz(~xnulinux_disk_used)) >= slots) {
++		lck_mtx_sleep(&xnulinux_disk_lock, LCK_SLEEP_DEFAULT, (event_t)&xnulinux_disk_used, THREAD_UNINT);
++	}
++	xnulinux_disk_used |= 1u << slot;
++	lck_mtx_unlock(&xnulinux_disk_lock);
++	bounce = (char *)xnulinux_host->disk_bounce + slot * xnulinux_host->disk_bounce_size;
+ 	while (done < length) {
+ 		unsigned long piece = MIN(length - done, (unsigned long)xnulinux_host->disk_bounce_size);
+ 		long long moved;
+ 
+ 		if (write) {
+-			memcpy(xnulinux_host->disk_bounce, (char *)buffer + done, piece);
++			memcpy(bounce, (char *)buffer + done, piece);
+ 		}
+-		moved = xnulinux_disk_request(write ? 1 : 0, piece, offset + done);
++		moved = xnulinux_disk_request(write ? 1 : 0, slot, piece, offset + done);
+ 		if (moved <= 0) {
+ 			break;
+ 		}
+ 		if (!write) {
+-			memcpy((char *)buffer + done, xnulinux_host->disk_bounce, (size_t)moved);
++			memcpy((char *)buffer + done, bounce, (size_t)moved);
+ 		}
+ 		done += (unsigned long)moved;
+ 		if ((unsigned long)moved < piece) {
+ 			break;
+ 		}
+ 	}
++	lck_mtx_lock(&xnulinux_disk_lock);
++	xnulinux_disk_used &= ~(1u << slot);
++	thread_wakeup_one((event_t)&xnulinux_disk_used);
+ 	lck_mtx_unlock(&xnulinux_disk_lock);
+ 	return (long)done;
+ }
+@@ -495,7 +511,7 @@ linux64_disk_sync(void)
+ 		return -1;
+ 	}
+ 	lck_mtx_lock(&xnulinux_flush_lock);
+-	long ret = (long)xnulinux_disk_request(2, 0, 0);
++	long ret = (long)xnulinux_disk_request(2, 0, 0, 0);
+ 	lck_mtx_unlock(&xnulinux_flush_lock);
+ 	return ret;
+ }

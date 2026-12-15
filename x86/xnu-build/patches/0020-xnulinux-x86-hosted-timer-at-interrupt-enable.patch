@@ -1,0 +1,30 @@
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index 55e0350..3208fe5 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -387,6 +387,25 @@ ml_set_interrupts_enabled(boolean_t enable)
+ 	istate = ((flags & EFL_IF) != 0);
+ 
+ 	if (enable) {
++#if XNULINUX_X86
++		/*
++		 * Hosted (as xnulinux's arm64 machine layer does it): a due timer is delivered here, where XNU turns its
++		 * interrupts back on, as the local APIC's interrupt would be taken just after the sti, without waiting
++		 * for an interrupt from the host to carry it in (fxk_after_irq). On the Razer the local APIC timer of
++		 * XNU's CPU did not reliably raise one; this needs none. The host's deadline is disarmed first (no
++		 * upcall: only a deadline earlier than the armed one goes to the host), so it is not delivered twice.
++		 */
++		if (xnulinux_host != NULL && !istate && get_interrupt_level() == 0) {
++			uint64_t dl = lapic_get_tsc_deadline_timer();
++
++			if (dl != 0 && rdtsc64() >= dl) {
++				lapic_set_tsc_deadline_timer(0);
++				disable_preemption();
++				timer_intr(FALSE, (uint64_t)__builtin_return_address(0));
++				enable_preemption();
++			}
++		}
++#endif
+ 		__asm__ volatile ("sti;nop");
+ 
+ 		if ((get_preemption_level() == 0) && (*ast_pending() & AST_URGENT)) {

@@ -1,0 +1,603 @@
+diff --git a/osfmk/i386/cpu.c b/osfmk/i386/cpu.c
+index a3e9516..327a849 100644
+--- a/osfmk/i386/cpu.c
++++ b/osfmk/i386/cpu.c
+@@ -184,6 +184,10 @@ cpu_machine_init(
+ {
+ 	cpu_data_t      *cdp = current_cpu_datap();
+ 
++#if XNULINUX_X86
++	extern struct xnulinux_x86_host *xnulinux_host;
++	if (xnulinux_host == NULL)
++#endif
+ 	PE_cpu_machine_init(cdp->cpu_id, !cdp->cpu_boot_complete);
+ 	cdp->cpu_boot_complete = TRUE;
+ 	cdp->cpu_running = TRUE;
+@@ -191,6 +195,9 @@ cpu_machine_init(
+ 
+ #if CONFIG_VMX
+ 	/* initialize VMX for every CPU */
++#if XNULINUX_X86
++	if (xnulinux_host == NULL)
++#endif
+ 	vmx_cpu_init();
+ #endif
+ }
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index d541197..4137e4b 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -34,6 +34,10 @@
+ #include <i386/cpu_threads.h>
+ #include <i386/cpuid.h>
+ #include <i386/machine_routines.h>
++#if XNULINUX_X86
++#include <xnulinux_x86/xnulinux_x86_host.h>
++extern struct xnulinux_x86_host *xnulinux_host;
++#endif
+ 
+ int force_tecs_at_idle;
+ int tecs_mode_supported;
+@@ -1051,6 +1055,28 @@ cpuid_set_info(void)
+ 		}
+ 	}
+ 
++#if XNULINUX_X86
++	{
++		if (xnulinux_host != NULL && xnulinux_host->ncpus > 1) {
++			uint32_t hosted_n = (uint32_t)xnulinux_host->ncpus;
++			uint32_t tpc = (info_p->core_count > 0) ? (info_p->thread_count / info_p->core_count) : 1;
++			if (tpc == 0) {
++				tpc = 1;
++			}
++			if (hosted_n >= tpc && (hosted_n % tpc) == 0) {
++				info_p->thread_count = hosted_n;
++				info_p->core_count = hosted_n / tpc;
++			} else {
++				info_p->thread_count = hosted_n;
++				info_p->core_count = hosted_n;
++				if (info_p->cpuid_cores_per_package > 0) {
++					info_p->cpuid_logical_per_package = info_p->cpuid_cores_per_package;
++				}
++			}
++		}
++	}
++#endif
++
+ 	DBG("cpuid_set_info():\n");
+ 	DBG("  core_count   : %d\n", info_p->core_count);
+ 	DBG("  thread_count : %d\n", info_p->thread_count);
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index 59b5bab..e7c9a33 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -129,23 +129,29 @@ extern void xcpm_bootstrap(void);
+ /* Set by the Linux loader (x86/xnu86) before vstart, when XNU runs hosted by Linux */
+ struct xnulinux_x86_host *xnulinux_host;
+ 
+-/* The console (pal_serial_putc, osfmk/i386/pal_routines.c): lines through the host */
+-static char xnulinux_line[160];
+-static unsigned int xnulinux_line_len;
++/* The console (pal_serial_putc, osfmk/i386/pal_routines.c): per-CPU lines through the host */
++static char xnulinux_line[MAX_CPUS][160];
++static unsigned int xnulinux_line_len[MAX_CPUS];
+ 
+ void
+ xnulinux_putc(char c)
+ {
++	unsigned int cpu = (xnulinux_host != NULL && xnulinux_host->version >= 10 && xnulinux_host->cpu_id != NULL) ?
++	    xnulinux_host->cpu_id() : 0;
++
++	if (cpu >= MAX_CPUS) {
++		cpu = 0;
++	}
+ 	if (c == '\r') {
+ 		return;
+ 	}
+ 	if (c != '\n') {
+-		xnulinux_line[xnulinux_line_len++] = c;
++		xnulinux_line[cpu][xnulinux_line_len[cpu]++] = c;
+ 	}
+-	if (c == '\n' || xnulinux_line_len == sizeof(xnulinux_line) - 1) {
+-		xnulinux_line[xnulinux_line_len] = 0;
+-		xnulinux_host->puts(xnulinux_line);
+-		xnulinux_line_len = 0;
++	if (c == '\n' || xnulinux_line_len[cpu] == sizeof(xnulinux_line[cpu]) - 1) {
++		xnulinux_line[cpu][xnulinux_line_len[cpu]] = 0;
++		xnulinux_host->puts(xnulinux_line[cpu]);
++		xnulinux_line_len[cpu] = 0;
+ 	}
+ }
+ #endif
+@@ -1172,6 +1178,9 @@ do_init_slave(boolean_t fast_restart)
+ 		pmap_cpu_init();
+ 
+ #if CONFIG_MCA
++#if XNULINUX_X86
++		if (xnulinux_host == NULL)
++#endif
+ 		mca_cpu_init();
+ #endif
+ 
+@@ -1191,12 +1200,21 @@ do_init_slave(boolean_t fast_restart)
+ 		init_fpu();
+ 
+ #if CONFIG_MTRR
++#if XNULINUX_X86
++		if (xnulinux_host == NULL)
++#endif
+ 		mtrr_update_cpu();
+ #endif
+ 		/* update CPU microcode and apply CPU workarounds */
++#if XNULINUX_X86
++		if (xnulinux_host == NULL)
++#endif
+ 		ucode_update_wake_and_apply_cpu_was();
+ 
+ 		/* Enable LBRs on non-boot CPUs */
++#if XNULINUX_X86
++		if (xnulinux_host == NULL)
++#endif
+ 		i386_lbr_init(cpuid_info(), false);
+ #if CONFIG_CPU_COUNTERS
+ 		cpc_cpu_transition(CPC_CPU_EARLY_INIT, current_cpu_datap());
+@@ -1207,11 +1225,17 @@ do_init_slave(boolean_t fast_restart)
+ 
+ #if CONFIG_VMX
+ 	/* resume VT operation */
++#if XNULINUX_X86
++	if (xnulinux_host == NULL)
++#endif
+ 	vmx_resume(FALSE);
+ #endif
+ 
+ #if CONFIG_MTRR
+ 	if (!fast_restart) {
++#if XNULINUX_X86
++		if (xnulinux_host == NULL)
++#endif
+ 		pat_init();
+ 	}
+ #endif
+diff --git a/osfmk/i386/lapic_native.c b/osfmk/i386/lapic_native.c
+index dd89a8d..2099fe1 100644
+--- a/osfmk/i386/lapic_native.c
++++ b/osfmk/i386/lapic_native.c
+@@ -75,22 +75,39 @@ extern struct xnulinux_x86_host *xnulinux_host;
+ #define XNULINUX_HOSTED (xnulinux_host != NULL)
+ 
+ /*
+- * Hosted by Linux: the CPU's local APIC is Linux's, so XNU gets one in memory. Its registers keep what XNU
+- * writes; the timer (one-shot count or TSC deadline) and the ICR go to the host. One CPU for now (4f: per CPU).
++ * Hosted by Linux: the CPU's local APIC is Linux's, so XNU gets one in memory per CPU. Its registers keep what XNU
++ * writes; the timer (one-shot count or TSC deadline) and the ICR go to the host.
+  */
+-static uint32_t hosted_lapic[0x40];
+-static uint64_t hosted_lapic_deadline, hosted_lapic_icr;
++static uint32_t hosted_lapic[MAX_CPUS][0x40];
++static uint64_t hosted_lapic_deadline[MAX_CPUS], hosted_lapic_icr[MAX_CPUS];
++
++static inline unsigned int
++hosted_lapic_cpu(void)
++{
++	unsigned int c = (xnulinux_host->version >= 10 && xnulinux_host->cpu_id != NULL) ?
++	    xnulinux_host->cpu_id() : 0;
++
++	return c < MAX_CPUS ? c : 0;
++}
+ 
+ static void
+ hosted_lapic_set_deadline(uint64_t deadline)
+ {
+-	hosted_lapic_deadline = deadline;
++	hosted_lapic_deadline[hosted_lapic_cpu()] = deadline;
+ 	xnulinux_host->set_timer(deadline);
+ }
+ 
+ static void
+ hosted_lapic_init(void)
+ {
++	unsigned int c = hosted_lapic_cpu();
++
++	hosted_lapic[c][ID] = c << LAPIC_ID_SHIFT;
++	hosted_lapic[c][VERSION] = 0x14 | (6 << 16);
++	hosted_lapic[c][SVR] = LAPIC_VECTOR(SPURIOUS);
++	hosted_lapic[c][LVT_TIMER] = hosted_lapic[c][LVT_THERMAL] = hosted_lapic[c][LVT_PERFCNT] = LAPIC_LVT_MASKED;
++	hosted_lapic[c][LVT_LINT0] = hosted_lapic[c][LVT_LINT1] = hosted_lapic[c][LVT_ERROR] = LAPIC_LVT_MASKED;
++	hosted_lapic[c][LVT_CMCI] = LAPIC_LVT_MASKED;
+ }
+ 
+ static uint32_t
+@@ -99,31 +116,32 @@ hosted_lapic_read(lapic_register_t reg)
+ 	if (reg == TIMER_CURRENT_COUNT || (unsigned)reg >= 0x40) {
+ 		return 0;
+ 	}
+-	return hosted_lapic[reg];
++	return hosted_lapic[hosted_lapic_cpu()][reg];
+ }
+ 
+ static void
+ hosted_lapic_write(lapic_register_t reg, uint32_t value)
+ {
+ 	static const uint8_t divide[8] = { 2, 4, 8, 16, 32, 64, 128, 1 };
++	unsigned int c = hosted_lapic_cpu();
+ 	uint32_t d;
+ 
+ 	switch (reg) {
+ 	case EOI:
+ 		return;
+ 	case ERROR_STATUS:
+-		hosted_lapic[ERROR_STATUS] = 0;
++		hosted_lapic[c][ERROR_STATUS] = 0;
+ 		return;
+ 	case TIMER_INITIAL_COUNT:
+ 		/* the bus clock is the TSC's (tsc_init, hosted) */
+-		hosted_lapic[reg] = value;
+-		d = hosted_lapic[TIMER_DIVIDE_CONFIG];
++		hosted_lapic[c][reg] = value;
++		d = hosted_lapic[c][TIMER_DIVIDE_CONFIG];
+ 		hosted_lapic_set_deadline(value == 0 ? 0 :
+ 		    rdtsc64() + (uint64_t)value * divide[(d & 3) | ((d >> 1) & 4)]);
+ 		return;
+ 	default:
+ 		if ((unsigned)reg < 0x40) {
+-			hosted_lapic[reg] = value;
++			hosted_lapic[c][reg] = value;
+ 		}
+ 	}
+ }
+@@ -131,13 +149,13 @@ hosted_lapic_write(lapic_register_t reg, uint32_t value)
+ static uint64_t
+ hosted_lapic_read_icr(void)
+ {
+-	return hosted_lapic_icr;
++	return hosted_lapic_icr[hosted_lapic_cpu()];
+ }
+ 
+ static void
+ hosted_lapic_write_icr(uint32_t dst, uint32_t cmd)
+ {
+-	hosted_lapic_icr = ((uint64_t)dst << 32) | (cmd & ~LAPIC_ICR_DS_PENDING);
++	hosted_lapic_icr[hosted_lapic_cpu()] = ((uint64_t)dst << 32) | (cmd & ~LAPIC_ICR_DS_PENDING);
+ 	xnulinux_host->send_ipi(dst, cmd);
+ }
+ 
+@@ -361,7 +379,7 @@ lapic_safe_apicid(void)
+ 
+ #if XNULINUX_X86
+ 	if (XNULINUX_HOSTED) {
+-		return (hosted_lapic[ID] >> LAPIC_ID_SHIFT) & LAPIC_ID_MASK;
++		return (hosted_lapic[hosted_lapic_cpu()][ID] >> LAPIC_ID_SHIFT) & LAPIC_ID_MASK;
+ 	}
+ #endif
+ 	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+@@ -447,6 +465,12 @@ lapic_reinit(bool for_wake)
+ void
+ lapic_init_slave(void)
+ {
++#if XNULINUX_X86
++	if (XNULINUX_HOSTED) {
++		hosted_lapic_init();
++		return;
++	}
++#endif
+ 	lapic_reinit(false);
+ #if DEBUG || DEVELOPMENT
+ 	if (rdmsr64(MSR_IA32_APIC_BASE) & MSR_IA32_APIC_BASE_BSP) {
+@@ -468,12 +492,7 @@ lapic_init(void)
+ 		is_x2apic = FALSE;
+ 		lapic_pbase = 0;
+ 		lapic_ops = &hosted_lapic_ops;
+-		hosted_lapic[ID] = 0;
+-		hosted_lapic[VERSION] = 0x14 | (6 << 16);
+-		hosted_lapic[SVR] = LAPIC_VECTOR(SPURIOUS);
+-		hosted_lapic[LVT_TIMER] = hosted_lapic[LVT_THERMAL] = hosted_lapic[LVT_PERFCNT] = LAPIC_LVT_MASKED;
+-		hosted_lapic[LVT_LINT0] = hosted_lapic[LVT_LINT1] = hosted_lapic[LVT_ERROR] = LAPIC_LVT_MASKED;
+-		hosted_lapic[LVT_CMCI] = LAPIC_LVT_MASKED;
++		hosted_lapic_init();
+ 		lapic_cpu_map_init();
+ 		lapic_cpu_map(lapic_safe_apicid(), 0);
+ 		current_cpu_datap()->cpu_phys_number = cpu_to_lapic[0];
+@@ -755,10 +774,12 @@ lapic_shutdown(bool for_sleep)
+ 	LAPIC_WRITE(SVR, LAPIC_READ(SVR) & ~LAPIC_SVR_ENABLE);
+ 
+ 	/* Bypass the APIC completely and update cpu features */
+-	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+-	lo &= ~MSR_IA32_APIC_BASE_ENABLE;
+-	wrmsr(MSR_IA32_APIC_BASE, lo, hi);
+-	cpuid_set_info();
++	if (!XNULINUX_HOSTED) {
++		rdmsr(MSR_IA32_APIC_BASE, lo, hi);
++		lo &= ~MSR_IA32_APIC_BASE_ENABLE;
++		wrmsr(MSR_IA32_APIC_BASE, lo, hi);
++		cpuid_set_info();
++	}
+ 
+ 	mp_enable_preemption();
+ }
+@@ -921,7 +942,7 @@ lapic_get_tsc_deadline_timer(void)
+ {
+ #if XNULINUX_X86
+ 	if (XNULINUX_HOSTED) {
+-		return hosted_lapic_deadline;
++		return hosted_lapic_deadline[hosted_lapic_cpu()];
+ 	}
+ #endif
+ 	return rdmsr64(MSR_IA32_TSC_DEADLINE);
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index 3208fe5..12d595b 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -1394,6 +1394,29 @@ ml_get_booter_memory_size(void)
+ 	return 0;
+ }
+ 
++#if XNULINUX_X86
++void
++xnulinux_start_cpus(void)
++{
++	extern struct xnulinux_x86_host *xnulinux_host;
++	if (xnulinux_host != NULL && max_cpus_from_firmware > 1) {
++		unsigned int ncpu = max_cpus_from_firmware;
++		processor_t proc;
++		for (unsigned int i = 0; i < ncpu; i++) {
++			ml_processor_register((cpu_id_t)0, i, &proc, i == 0, FALSE);
++		}
++		ml_set_max_cpus(ncpu);
++		for (unsigned int i = 0; i < ncpu; i++) {
++			kern_return_t kr = ml_processor_register((cpu_id_t)0, i, &proc, i == 0, TRUE);
++			kprintf("xnulinux: CPU %u started (%d)\n", i, kr);
++		}
++		kprintf("xnulinux: SMP ready: max_cpus=%d phys=%d log=%d\n",
++		    machine_info.max_cpus, machine_info.physical_cpu_max,
++		    machine_info.logical_cpu_max);
++	}
++}
++#endif
++
+ void
+ machine_lockdown(void)
+ {
+ 	x86_64_protect_data_const();
+ }
+ 
+diff --git a/osfmk/i386/mp_desc.c b/osfmk/i386/mp_desc.c
+index da4afd5..b82ce87 100644
+--- a/osfmk/i386/mp_desc.c
++++ b/osfmk/i386/mp_desc.c
+@@ -514,7 +514,11 @@ hosted_idt_load(cpu_data_t *cdp)
+ 		}
+ 		built = true;
+ 	}
+-	*xnulinux_host->fault_stack = cdp->cpu_desc_index.cdi_ktssb->ist1;
++	if (xnulinux_host->version >= 10 && xnulinux_host->set_fault_stack != NULL) {
++		xnulinux_host->set_fault_stack(cdp->cpu_desc_index.cdi_ktssb->ist1);
++	} else {
++		*xnulinux_host->fault_stack = cdp->cpu_desc_index.cdi_ktssb->ist1;
++	}
+ 	idtr.size = 0x1000 + cdp->cpu_number;	/* as below: the CPU number, which user code reads with sidt (_os_cpu_number) */
+ 	idtr.base = (uint64_t)hosted_idt64;
+ 	lidt((uintptr_t *)&idtr);
+@@ -536,7 +540,11 @@ cpu_desc_load(cpu_data_t *cdp)
+ 		/* hosted: Linux's GDT, TSS and LDT stay loaded; the IDT is XNU's and the host's (above) */
+ 		hosted_idt_load(cdp);
+ 		/* where the host and XNU's user-mode entries (idt64.s) find this GS base */
+-		*(volatile uint64_t *)XNULINUX_X86_WIN_KERNEL_GS = (uintptr_t) cdp;
++		if (xnulinux_host->version >= 10 && xnulinux_host->set_kernel_gs != NULL) {
++			xnulinux_host->set_kernel_gs((uintptr_t) cdp);
++		} else {
++			*(volatile uint64_t *)XNULINUX_X86_WIN_KERNEL_GS = (uintptr_t) cdp;
++		}
+ 		return;
+ 	}
+ #endif
+diff --git a/osfmk/i386/mp_native.c b/osfmk/i386/mp_native.c
+index f7d2ef1..3226fe9 100644
+--- a/osfmk/i386/mp_native.c
++++ b/osfmk/i386/mp_native.c
+@@ -35,6 +35,8 @@
+ #include <i386/cpu_data.h>
+ #include <i386/pmap.h>
+ #include <i386/bit_routines.h>
++#include <i386/misc_protos.h>
++#include <i386/mp_desc.h>
+ 
+ /* PAL-related routines */
+ void i386_cpu_IPI(int cpu);
+@@ -78,9 +80,32 @@ i386_smp_init(int nmi_vector, i386_intr_func_t nmi_handler, int ipi_vector, i386
+ 	return TRUE;
+ }
+ 
++#if XNULINUX_X86
++static void __attribute__((noreturn))
++hosted_slave_pstart(uint64_t slot_num)
++{
++	cpu_data_t *cdp = cpu_datap((int)slot_num);
++
++	cpu_desc_load(cdp);
++	x86_init_wrapper((uintptr_t)i386_init_slave, cdp->cpu_int_stack_top);
++}
++#endif
++
+ void
+ i386_start_cpu(int lapic_id, __unused int cpu_num )
+ {
++#if XNULINUX_X86
++	{
++		extern struct xnulinux_x86_host *xnulinux_host;
++		if (xnulinux_host != NULL && xnulinux_host->version >= 10 && xnulinux_host->start_cpu != NULL) {
++			xnulinux_host->start_cpu((unsigned int)cpu_num,
++			    (uint64_t)(uintptr_t)hosted_slave_pstart,
++			    (uint64_t)cpu_num,
++			    (uint64_t)current_cpu_datap()->cpu_kernel_cr3);
++			return;
++		}
++	}
++#endif
+ 	LAPIC_WRITE_ICR(lapic_id, LAPIC_ICR_DM_INIT);
+ 	delay(100);
+ 	LAPIC_WRITE_ICR(lapic_id,
+diff --git a/osfmk/x86_64/idt64.s b/osfmk/x86_64/idt64.s
+index a55623a..cd52bf1 100644
+--- a/osfmk/x86_64/idt64.s
++++ b/osfmk/x86_64/idt64.s
+@@ -44,21 +44,37 @@
+  * Hosted by Linux (docs/x86_64-boot.md): while XNU's user code runs, KERNEL_GS_BASE holds Linux's per-CPU base, not
+  * cpu_data, so that Linux's NMI and #MC entries and the host's interrupt gates find theirs when they swapgs from user
+  * mode. An entry from user mode sets XNU's GS base after its swapgs; an exit to user mode puts Linux's in the GS base
+- * for its swapgs to move to KERNEL_GS_BASE. Through the world switch's window, which every CR3 of XNU's maps: every
+- * register and the flags are kept, and the entry's fixup changes nothing when cpu_data was in KERNEL_GS_BASE already
+- * (hi64_syscall's second swapgs). A kernel built with XNULINUX_X86 runs user code only hosted.
++ * for its swapgs to move to KERNEL_GS_BASE. Each CPU finds its own slot in the world switch's window via RDPID
++ * (IA32_TSC_AUX holds the Linux CPU id in bits 0..11; XNU never writes IA32_TSC_AUX). Registers and RFLAGS are saved
++ * on the kernel stack; hi64_syscall uses fxk_xnu_syscall_entry in xnu86.ko before switching stacks.
+  */
+ #define SWAPGS_FROM_USER \
+ 	swapgs ; \
+-	movabsq	%rax, XNULINUX_X86_WIN_SCRATCH ; \
+-	movabsq	XNULINUX_X86_WIN_KERNEL_GS, %rax ; \
++	pushfq ; \
++	pushq	%rax ; \
++	pushq	%rcx ; \
++	.byte	0xf3, 0x0f, 0xc7, 0xf9 ; \
++	andl	$0xfff, %ecx ; \
++	shlq	$12, %rcx ; \
++	movabsq	$XNULINUX_X86_WIN_VA, %rax ; \
++	movq	XNULINUX_X86_WIN_KERNEL_GS_OFF(%rax, %rcx), %rax ; \
+ 	wrgsbase %rax ; \
+-	movabsq	XNULINUX_X86_WIN_SCRATCH, %rax
++	popq	%rcx ; \
++	popq	%rax ; \
++	popfq
+ #define SWAPGS_TO_USER \
+-	movabsq	%rax, XNULINUX_X86_WIN_SCRATCH ; \
+-	movabsq	XNULINUX_X86_WIN_LINUX_GS, %rax ; \
++	pushfq ; \
++	pushq	%rax ; \
++	pushq	%rcx ; \
++	.byte	0xf3, 0x0f, 0xc7, 0xf9 ; \
++	andl	$0xfff, %ecx ; \
++	shlq	$12, %rcx ; \
++	movabsq	$XNULINUX_X86_WIN_VA, %rax ; \
++	movq	XNULINUX_X86_WIN_LINUX_GS_OFF(%rax, %rcx), %rax ; \
+ 	wrgsbase %rax ; \
+-	movabsq	XNULINUX_X86_WIN_SCRATCH, %rax ; \
++	popq	%rcx ; \
++	popq	%rax ; \
++	popfq ; \
+ 	swapgs
+ #else
+ #define SWAPGS_FROM_USER	swapgs
+@@ -559,7 +575,9 @@ Entry(idt64_double_fault)
+ 
+ Entry(hi64_syscall)
+ Entry(idt64_syscall)
++#if !XNULINUX_X86
+ 	SWAPGS_FROM_USER
++#endif
+      /* Use RAX as a temporary by shifting its contents into R11[32:63]
+       * The systemcall number is defined to be a 32-bit quantity, as is
+       * RFLAGS.
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -233,7 +233,11 @@ extern int      kernPhysPML4EntryCount;
+ 
+ 
+ #ifndef NKPT
++#if XNULINUX_X86
++#define NKPT            2048    /* cover full 4 GiB (NPGPTD * 512) for any DMA32 block.pa slide */
++#else
+ #define NKPT            500     /* actual number of bootstrap kernel page tables */
+ #endif
++#endif
+ 
+ 
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1267,6 +1267,23 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ #endif
+ 
+ 	/* For very early panics before XNU serial initialization. */
++#if XNULINUX_X86
++	{
++		extern struct xnulinux_x86_host *xnulinux_host;
++		if (xnulinux_host != NULL && panic_format_str != NULL) {
++			char xbuf[240];
++			va_list args_copy;
++			if (panic_args != NULL) {
++				va_copy(args_copy, *panic_args);
++				vsnprintf(xbuf, sizeof(xbuf), panic_format_str, args_copy);
++				va_end(args_copy);
++			} else {
++				snprintf(xbuf, sizeof(xbuf), "%s", panic_format_str);
++			}
++			kprintf("xnulinux PANIC cpu%d caller=0x%lx: %s\n", cpu_number(), panic_caller, xbuf);
++		}
++	}
++#endif
+ 	if (PE_kputc == NULL) {
+ 		char buf[EARLY_PANIC_BUFLEN];
+ 		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);
+diff --git a/osfmk/x86_64/pmap_pcid.c b/osfmk/x86_64/pmap_pcid.c
+--- a/osfmk/x86_64/pmap_pcid.c
++++ b/osfmk/x86_64/pmap_pcid.c
+@@ -74,7 +74,9 @@ pmap_pcid_configure(void)
+ 
+ 	if (PE_parse_boot_argn("-pmap_pcid_disable", &pmap_pcid_disabled, sizeof(pmap_pcid_disabled))) {
+ 		pmap_pcid_log("PMAP: PCID feature disabled\n");
+-		printf("PMAP: PCID feature disabled, %u\n", pmap_pcid_disabled);
++		if (ccpu == 0) {
++			printf("PMAP: PCID feature disabled, %u\n", pmap_pcid_disabled);
++		}
+ 		kprintf("PMAP: PCID feature disabled %u\n", pmap_pcid_disabled);
+ 	}
+ 	/* no_shared_cr3+PCID is currently unsupported */
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -825,6 +825,10 @@ kernel_bootstrap_thread(void)
+ 	 */
+ 	kernel_bootstrap_log("initialize_screen");
+ 	initialize_screen(NULL, kPEAcquireScreen);
++#if XNULINUX_X86
++	extern void xnulinux_start_cpus(void);
++	xnulinux_start_cpus();
++#endif
+ 	kernel_bootstrap_log("vm_commpage_init");
+ 
+ 	/*
+diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+--- a/iokit/Kernel/IONVRAM.cpp
++++ b/iokit/Kernel/IONVRAM.cpp
+@@ -1894,6 +1894,11 @@ IODTNVRAM::copyProperty(const char *aKey) const
+ 	OSSharedPtr<const OSSymbol> keySymbol;
+ 	OSSharedPtr<OSObject>       theObject;
+ 
++#if XNULINUX_X86
++	if (aKey == nullptr) {
++		return nullptr;
++	}
++#endif
+ 	keySymbol = OSSymbol::withCString(aKey);
+ 	if (keySymbol != nullptr) {
+ 		theObject = copyProperty(keySymbol.get());
+diff --git a/osfmk/i386/locks_i386.c b/osfmk/i386/locks_i386.c
+index c71bc54..95d911e 100644
+--- a/osfmk/i386/locks_i386.c
++++ b/osfmk/i386/locks_i386.c
+@@ -2234,6 +2234,12 @@ __startup_func
+ void
+ lck_init_pv(void)
+ {
++#if XNULINUX_X86
++	extern struct xnulinux_x86_host *xnulinux_host;
++	if (xnulinux_host != NULL) {
++		return;
++	}
++#endif
+ 	uint32_t pvtck = 1;
+ 	PE_parse_boot_argn("pvticket", &pvtck, sizeof(pvtck));
+ 	if (pvtck == 0) {

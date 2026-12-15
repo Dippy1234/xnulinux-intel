@@ -1,0 +1,3 @@
+# Apple's private Wi-Fi classes (laobamac/itlwm 83c423e, GPL-2.0) and networking headers (acidanthera/MacKernelSDK)
+~/xnu86-kit/wifi-work/inc
+~/xnu86-kit/wifi-work/src/itlwm/include

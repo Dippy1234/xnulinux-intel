@@ -1,0 +1,145 @@
+diff --git a/bsd/dev/i386/systemcalls.c b/bsd/dev/i386/systemcalls.c
+index 8c2d92b..897f109 100644
+--- a/bsd/dev/i386/systemcalls.c
++++ b/bsd/dev/i386/systemcalls.c
+@@ -82,7 +82,8 @@ extern const char *syscallnames[];
+  * A debugging aid while macOS's user space is brought up hosted: boot-arg xnulinux_trace=N prints the first N system
+  * calls and Mach traps of launchd (pid 1), then up to 1000 more that fail: number, name, first arguments, result,
+  * and the path or sysctl name they carry (sysctl's numeric name, and the name a name-to-number lookup is given). No
+- * boot-arg, no trace.
++ * boot-arg, no trace. xnulinux_trace_name=NAME adds the first 3000 of every process of that name (mount, say), as
++ * well as launchd's.
+  */
+ #include <pexpert/pexpert.h>
+ 
+@@ -91,6 +92,8 @@ void xnulinux_trace_mach(int call, const uint64_t *a, kern_return_t kr, int retu
+ 
+ static int xnulinux_trace_all = -1;
+ static int xnulinux_trace_err;
++static char xnulinux_trace_name[MAXCOMLEN + 1];
++static int xnulinux_trace_named;
+ 
+ static bool
+ xnulinux_trace_want(proc_t p, bool failed)
+@@ -101,13 +104,24 @@ xnulinux_trace_want(proc_t p, bool failed)
+ 		if (!PE_parse_boot_argn("xnulinux_trace", &n, sizeof(n)) || n < 0) {
+ 			n = 0;
+ 		}
++		if (!PE_parse_boot_arg_str("xnulinux_trace_name", xnulinux_trace_name, sizeof(xnulinux_trace_name))) {
++			xnulinux_trace_name[0] = 0;
++		}
++		xnulinux_trace_named = xnulinux_trace_name[0] ? 3000 : 0;
+ 		xnulinux_trace_err = n ? 1000 : 0;
+ 		xnulinux_trace_all = n;
+ 	}
+-	if (xnulinux_trace_all == 0 && xnulinux_trace_err == 0) {
++	if (p == PROC_NULL) {
+ 		return false;
+ 	}
+-	if (p == PROC_NULL || proc_pid(p) != 1) {
++	if (proc_pid(p) != 1) {
++		if (xnulinux_trace_named > 0 && strncmp(proc_best_name(p), xnulinux_trace_name, MAXCOMLEN) == 0) {
++			xnulinux_trace_named--;
++			return true;
++		}
++		return false;
++	}
++	if (xnulinux_trace_all == 0 && xnulinux_trace_err == 0) {
+ 		return false;
+ 	}
+ 	if (xnulinux_trace_all > 0) {
+@@ -214,7 +228,7 @@ xnulinux_trace_unix(proc_t p, unsigned int code, const uint64_t *a, int error, c
+ 			}
+ 		}
+ 	}
+-	printf("xnulinux: pid1 %u %s(%llx, %llx, %llx, %llx)%s%s%s%s%s%s%s%s%s = %d [%llx]\n", code,
++	printf("xnulinux: pid%d %u %s(%llx, %llx, %llx, %llx)%s%s%s%s%s%s%s%s%s = %d [%llx]\n", proc_pid(p), code,
+ 	    code < nsysent ? syscallnames[code] : "?", a[0], a[1], a[2], a[3],
+ 	    s0[0] ? " \"" : "", s0, s0[0] ? "\"" : "", s1[0] ? " \"" : "", s1, s1[0] ? "\"" : "",
+ 	    oid[0] ? " [" : "", oid, oid[0] ? "]" : "", error, rv[0]);
+@@ -223,10 +237,12 @@ xnulinux_trace_unix(proc_t p, unsigned int code, const uint64_t *a, int error, c
+ void
+ xnulinux_trace_mach(int call, const uint64_t *a, kern_return_t kr, int returns_port)
+ {
+-	if (!xnulinux_trace_want(current_proc(), returns_port ? kr == 0 : kr != KERN_SUCCESS)) {
++	proc_t p = current_proc();
++
++	if (!xnulinux_trace_want(p, returns_port ? kr == 0 : kr != KERN_SUCCESS)) {
+ 		return;
+ 	}
+-	printf("xnulinux: pid1 mach %d %s(%llx, %llx, %llx, %llx) = %#x\n", call, mach_syscall_name_table[call],
++	printf("xnulinux: pid%d mach %d %s(%llx, %llx, %llx, %llx) = %#x\n", proc_pid(p), call, mach_syscall_name_table[call],
+ 	    a[0], a[1], a[2], a[3], kr);
+ }
+ #endif /* XNULINUX_X86 */
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index f0f332c..04be1ce 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -116,6 +116,7 @@
+ #include <i386/cpu_threads.h>
+ #include <machine/pal_routines.h>
+ #include <i386/lbr.h>
++#include <pexpert/pexpert.h>
+ 
+ extern void throttle_lowpri_io(int);
+ extern void kprint_state(x86_saved_state64_t *saved_state);
+@@ -1068,6 +1069,48 @@ uint32_t fsigs[2];
+ uint32_t fsigns, fsigcs;
+ #endif
+ 
++#if XNULINUX_X86
++/*
++ * Hosted bring-up (with boot-arg xnulinux_trace): a user exception that becomes a signal, printed with the process,
++ * the trap, the faulting address, the registers that locate it and the top of the user stack (after a jump to 0,
++ * the caller's return address is its first word). The first 32 only.
++ */
++extern int proc_selfpid(void);
++extern void proc_selfname(char *buf, int size);
++
++static void
++xnulinux_user_fault(x86_saved_state_t *ss, int type, int err, user_addr_t vaddr, user_addr_t rip)
++{
++	static int left = -1;
++	x86_saved_state64_t *r;
++	uint64_t w[16] = {};
++	char name[33];
++	int n = 0;
++
++	if (left < 0) {
++		left = PE_parse_boot_argn("xnulinux_trace", &n, sizeof(n)) && n > 0 ? 32 : 0;
++	}
++	if (left == 0 || !is_saved_state64(ss)) {
++		return;
++	}
++	left--;
++	r = saved_state64(ss);
++	proc_selfname(name, sizeof(name));
++	printf("xnulinux: user fault: pid %d %s, trap %d err %#x addr %#llx rip %#llx rsp %#llx rbp %#llx\n",
++	    proc_selfpid(), name, type, err, (unsigned long long)vaddr, (unsigned long long)rip,
++	    (unsigned long long)r->isf.rsp, (unsigned long long)r->rbp);
++	if (copyin((user_addr_t)r->isf.rsp, w, sizeof(w)) == 0) {
++		printf("xnulinux:   stack %llx %llx %llx %llx %llx %llx %llx %llx\n", w[0], w[1], w[2], w[3], w[4], w[5],
++		    w[6], w[7]);
++		printf("xnulinux:   stack %llx %llx %llx %llx %llx %llx %llx %llx\n", w[8], w[9], w[10], w[11], w[12],
++		    w[13], w[14], w[15]);
++	}
++	if (r->rbp != 0 && copyin((user_addr_t)r->rbp, w, 2 * sizeof(w[0])) == 0) {
++		printf("xnulinux:   frame %llx: saved rbp %llx, return %llx\n", (unsigned long long)r->rbp, w[0], w[1]);
++	}
++}
++#endif
++
+ /*
+  *	Trap from user mode.
+  */
+@@ -1393,6 +1436,9 @@ user_trap(
+ 		uint16_t cs;
+ 		boolean_t intrs;
+ 
++#if XNULINUX_X86
++		xnulinux_user_fault(saved_state, type, err, vaddr, rip);
++#endif
+ 		if (is_saved_state64(saved_state)) {
+ 			cs = saved_state64(saved_state)->isf.cs;
+ 		} else {

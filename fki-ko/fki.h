@@ -25,6 +25,12 @@ typedef u64 fki_u64;
 #define FKI_CAP_HIGH_WINDOW (1UL << 1)	/* host manages TTBR1 high window */
 #define FKI_CAP_PAC         (1UL << 2)	/* per-context PAC keys supported */
 #define FKI_CAP_EXEC_ONLY   (1UL << 3)	/* execute-only (--x) user mappings supported */
+/* x86_64 hosts (fki_x86_64.c): what the foreign world switch must take care of on this CPU. */
+#define FKI_CAP_X86_64      (1UL << 8)	/* an x86_64 host: the fki_x86_* calls below are there */
+#define FKI_CAP_X86_IBT     (1UL << 9)	/* Linux enforces kernel IBT: clear IA32_S_CET.ENDBR_EN while foreign code runs */
+#define FKI_CAP_X86_SHSTK   (1UL << 10)	/* user shadow stacks: IA32_U_CET is zeroed before foreign user code runs */
+#define FKI_CAP_X86_PCID    (1UL << 11)	/* CR4.PCIDE: Linux uses PCIDs 1..N, PCID 0 is the foreign world's */
+#define FKI_CAP_X86_PKU     (1UL << 12)	/* CR4.PKE: PKRU is part of the foreign thread's XSAVE state */
 
 /* Page mapping protection bits for fki_high_map() and fki_as_map(). */
 #define FKI_PROT_READ       (1 << 0)
@@ -63,10 +69,42 @@ struct fki_utcb_stop {
 	fki_u64 fault_addr, fault_ip, esr;
 };
 
+/*
+ * x86_64: what the host has on one CPU, for a foreign kernel that loads its own CR3, IDT and syscall entry while it runs
+ * and gives them back when Linux runs (docs/x86_64-port.md). Plain addresses and values; read on the CPU it describes.
+ */
+struct fki_x86_host {
+	fki_u64 idt_base;		/* Linux's IDT (sidt): its NMI, #DB, #DF and #MC gates are copied into the foreign IDT */
+	fki_u64 idt_limit;
+	fki_u64 lstar;			/* Linux's SYSCALL entry (IA32_LSTAR) */
+	fki_u64 gs_base;		/* Linux's per-CPU base (IA32_GS_BASE in kernel mode) */
+	fki_u64 tss_sp0;		/* address of this CPU's TSS.RSP0, which the foreign world sets while its user code runs */
+	fki_u64 s_cet;			/* IA32_S_CET as Linux runs (0 without CET) */
+	fki_u64 kernel_cs, kernel_ds;	/* Linux's GDT, kept loaded: the foreign world uses its selectors */
+	fki_u64 user_cs, user_ds;
+	fki_u64 xsave_size;		/* XSAVE area for the components in XCR0 */
+	fki_u64 xcr0;
+	fki_u64 tsc_hz;
+	fki_u64 top_level_free;		/* bit n: top-level page-table slot 256 + n is unused by Linux (the guard hole) */
+	/*
+	 * Address of this CPU's top-of-task-stack word, where Linux's entry code puts an event taken in user mode (NMI,
+	 * #MC). Foreign user code runs on a Linux kernel thread whose stack is in use, so the foreign world points it at
+	 * a stack of its own while that code runs, and puts Linux's value back before Linux runs.
+	 */
+	fki_u64 top_of_stack;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 int fki_version(void);
+/*
+ * x86_64 only (FKI_CAP_X86_64). fki_x86_host: the host state of the calling CPU (preemption off). fki_x86_kernel_top:
+ * Linux's top-level page-table entries for the kernel half (slots 256..511, 256 of them), to copy into a foreign
+ * top-level table so that Linux stays mapped while the foreign CR3 is loaded.
+ */
+int fki_x86_host(struct fki_x86_host *h);
+int fki_x86_kernel_top(fki_u64 *entries);
 unsigned long fki_caps(void);
 int fki_cpu_id(void);
 void fki_log(const char *s, unsigned long len);
@@ -92,6 +130,8 @@ int fki_random_wait(void);
  * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
+int fki_contig_alloc_any(unsigned long size, struct fki_region *r);
+int fki_contig_alloc_any_raw(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
@@ -151,6 +191,11 @@ void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile uns
  * reschedule if it must (RCU, other tasks on this CPU), then return with IRQs and preemption off again.
  */
 void fki_yield(void);
+/*
+ * From inside fki_enter(): fn(arg) as Linux, which may turn interrupts and preemption on (and must turn them off again
+ * before it returns) and so sleep; the foreign kernel's FPU registers are Linux's to reload afterwards.
+ */
+void fki_linux_runs_ext(void (*fn)(void *), void *arg);
 /* The host's wall clock (UTC): seconds and nanoseconds since 1970. */
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
 /*
@@ -216,6 +261,7 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).
  */
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+long fki_hostcall_thread(const void *req, unsigned long len, void *reply, unsigned long max);	/* from an ordinary thread */
 /*
  * Byte channels to Linux user processes: FKI_CHANNELS of them, numbered from 0. Each is a ring of bytes each way between
  * the foreign kernel's end and a character device (/dev/xnu-chan0, /dev/xnu-chan1: read, write and poll, blocking or
@@ -232,7 +278,7 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  * The foreign kernel's calls never wait: they move what fits now. From inside fki_enter() or ordinary Linux context, on
  * any CPU; the foreign kernel has one reader and one writer in a channel at a time.
  */
-#define FKI_CHANNELS 2
+#define FKI_CHANNELS 6	/* x86_64: 2 is the sound card's (XnuAudio), 3 the Wi-Fi card's, 4 the backlight's (XnuDisplay), 5 the microphone's */
 #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
 #define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
 /* The foreign kernel's end: 0, -EBUSY when it is open already, -ENODEV when there is no such channel. */

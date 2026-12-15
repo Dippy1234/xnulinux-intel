@@ -197,6 +197,7 @@ void fki_linux_runs_ext(void (*fn)(void *), void *arg)
 {
 	fki_linux_runs(fn, arg);
 }
+EXPORT_SYMBOL(fki_linux_runs_ext);
 
 struct fki_idle_args { fki_u64 ns; const volatile unsigned int *wake; };
 
@@ -593,6 +594,9 @@ static void __exit fki_exit(void)
 		fki_netdev = NULL;
 	}
 	skb_queue_purge(&fki_net_rxq);
+#ifdef CONFIG_X86_64
+	fki_foreign_exit();
+#endif
 	fki_arch_exit();
 }
 module_init(fki_init);
@@ -600,3 +604,4 @@ module_exit(fki_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Foreign kernel interface v1");
+MODULE_IMPORT_NS("DMA_BUF");

@@ -1,0 +1,18 @@
+diff --git a/osfmk/kern/waitq.c b/osfmk/kern/waitq.c
+index c853fbd..10019ca 100644
+--- a/osfmk/kern/waitq.c
++++ b/osfmk/kern/waitq.c
+@@ -1394,11 +1394,13 @@ waitq_assert_wait64_locked(waitq_t waitq,
+ 
+ 		if (deadline != 0) {
+ 			bool was_active;
++#if defined(__arm64__)	/* osfmk/kern/exception.c: the arm64 bring-up diagnostics */
+ 			extern uint64_t virt_wait_short_abs;   /* bring-up (boot-arg pc-sample): who waits with a deadline already past */
+ 			if (__improbable(virt_wait_short_abs != 0 && deadline < mach_absolute_time() + virt_wait_short_abs)) {
+ 				extern void virt_note_short_wait(void);
+ 				virt_note_short_wait();
+ 			}
++#endif
+ 
+ 			was_active = timer_call_enter_with_leeway(thread->wait_timer,
+ 			    NULL,

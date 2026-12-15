@@ -1,0 +1,117 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index 1e51d70..4824541 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -453,6 +453,7 @@ linux64_disk_sync(void)
+ #include <kern/thread_call.h>
+ #include <kern/startup.h>
+ #include <kern/task.h>
++#include <kern/recount.h>
+ 
+ extern char *proc_name_address(void *p);
+ #include <vm/vm_map_xnu.h>
+@@ -542,6 +543,91 @@ xnulinux_dump_threads(__unused thread_call_param_t p0, __unused thread_call_para
+ 	lck_mtx_unlock(&tasks_threads_lock);
+ }
+ 
++/*
++ * A debugging aid while XNU is brought up hosted: boot-arg xnulinux_top=N prints, every N seconds, the processes that
++ * used the CPU most in that time (their threads' recount time, live threads only), and how many processes there are:
++ * what keeps a busy XNU busy, and whether a process (the Dock) has started yet.
++ */
++#define XNULINUX_TOP_N 1024
++static thread_call_t xnulinux_top_call;
++static uint32_t xnulinux_top_secs;
++static struct {
++	int pid;
++	char name[17];
++	uint64_t now, last;
++} xnulinux_top_tab[XNULINUX_TOP_N];
++
++static void
++xnulinux_top(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	thread_t thread;
++	unsigned int i, k, nproc = 0;
++	uint64_t deadline;
++
++	for (i = 0; i < XNULINUX_TOP_N; i++) {
++		xnulinux_top_tab[i].now = 0;
++	}
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&threads, thread, thread_t, threads) {
++		task_t task = get_threadtask(thread);
++		void *proc = task ? get_bsdtask_info(task) : NULL;
++		int pid = task ? task_pid(task) : -1;
++
++		if (pid < 0 || (thread->state & TH_IDLE)) {
++			continue;	/* the idle threads' time is the CPU's idle time */
++		}
++		for (i = (unsigned int)pid % XNULINUX_TOP_N, k = 0; k < XNULINUX_TOP_N; k++, i = (i + 1) % XNULINUX_TOP_N) {
++			if (xnulinux_top_tab[i].pid == pid && xnulinux_top_tab[i].name[0]) {
++				break;
++			}
++			if (!xnulinux_top_tab[i].name[0]) {
++				xnulinux_top_tab[i].pid = pid;
++				strlcpy(xnulinux_top_tab[i].name, proc ? proc_name_address(proc) : "?", sizeof(xnulinux_top_tab[i].name));
++				if (!xnulinux_top_tab[i].name[0]) {
++					strlcpy(xnulinux_top_tab[i].name, "?", sizeof(xnulinux_top_tab[i].name));
++				}
++				xnulinux_top_tab[i].last = 0;
++				break;
++			}
++		}
++		if (k < XNULINUX_TOP_N) {
++			xnulinux_top_tab[i].now += recount_thread_time_mach(thread);
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	for (i = 0; i < XNULINUX_TOP_N; i++) {
++		nproc += xnulinux_top_tab[i].now != 0;
++	}
++	kprintf("xnulinux: top, last %u s, %u processes with threads:\n", xnulinux_top_secs, nproc);
++	for (k = 0; k < 12; k++) {
++		unsigned int best = XNULINUX_TOP_N;
++		uint64_t bd = 0, ns;
++
++		for (i = 0; i < XNULINUX_TOP_N; i++) {
++			uint64_t d = xnulinux_top_tab[i].now > xnulinux_top_tab[i].last ? xnulinux_top_tab[i].now - xnulinux_top_tab[i].last : 0;
++
++			if (xnulinux_top_tab[i].name[0] && d > bd) {
++				bd = d;
++				best = i;
++			}
++		}
++		if (best == XNULINUX_TOP_N) {
++			break;
++		}
++		absolutetime_to_nanoseconds(bd, &ns);
++		kprintf("xnulinux:   top %llu ms pid %d %s\n", ns / NSEC_PER_MSEC, xnulinux_top_tab[best].pid, xnulinux_top_tab[best].name);
++		xnulinux_top_tab[best].last = xnulinux_top_tab[best].now;	/* listed: out of the running for this round */
++	}
++	for (i = 0; i < XNULINUX_TOP_N; i++) {
++		if (xnulinux_top_tab[i].now == 0) {
++			xnulinux_top_tab[i].name[0] = 0;	/* gone */
++		}
++		xnulinux_top_tab[i].last = xnulinux_top_tab[i].now;
++	}
++	clock_interval_to_deadline(xnulinux_top_secs, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(xnulinux_top_call, deadline);
++}
++
+ __startup_func
+ static void
+ xnulinux_threads_init(void)
+@@ -549,6 +635,12 @@ xnulinux_threads_init(void)
+ 	uint32_t secs = 0;
+ 	uint64_t deadline;
+ 
++	if (xnulinux_host != NULL && PE_parse_boot_argn("xnulinux_top", &xnulinux_top_secs, sizeof(xnulinux_top_secs)) &&
++	    xnulinux_top_secs != 0) {
++		xnulinux_top_call = thread_call_allocate_with_options(xnulinux_top, NULL, THREAD_CALL_PRIORITY_HIGH, 0);
++		clock_interval_to_deadline(xnulinux_top_secs, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(xnulinux_top_call, deadline);
++	}
+ 	if (xnulinux_host == NULL || !PE_parse_boot_argn("xnulinux_threads", &secs, sizeof(secs)) || secs == 0) {
+ 		return;
+ 	}

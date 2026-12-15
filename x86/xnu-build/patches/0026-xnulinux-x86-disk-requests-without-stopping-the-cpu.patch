@@ -1,0 +1,68 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -392,6 +392,43 @@
+  */
+ static LCK_GRP_DECLARE(xnulinux_disk_grp, "xnulinux_disk");
+ static LCK_MTX_DECLARE(xnulinux_disk_lock, &xnulinux_disk_grp);
++static LCK_MTX_DECLARE(xnulinux_flush_lock, &xnulinux_disk_grp);
++
++/*
++ * One request (op: 0 read, 1 write, 2 flush). Where this thread may wait, the host is asked to do it meanwhile
++ * (disk_io(8 + op), then disk_io(16 or 17) until that is not -EINPROGRESS) and this CPU goes on taking interrupts:
++ * one stopped in the host for the whole request answers no TLB shootdown. Otherwise, and with a host that does not
++ * know this (-EINVAL), disk_io(op) as before.
++ */
++static long long
++xnulinux_disk_request(int op, unsigned long long length, unsigned long long offset)
++{
++	static int wait_channel;
++	long long ret;
++	uint64_t start, spin, now;
++
++	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0 ||
++	    xnulinux_host->disk_io(8 + op, length, offset) != 0) {
++		return xnulinux_host->disk_io(op, length, offset);
++	}
++	start = mach_absolute_time();
++	nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &spin);
++	while ((ret = xnulinux_host->disk_io(op == 2 ? 17 : 16, 0, 0)) == -115 /* EINPROGRESS */) {
++		now = mach_absolute_time();
++		if (now - start < spin) {
++			for (int i = 0; i < 40; i++) {
++				__asm__ volatile ("pause");
++			}
++			continue;
++		}
++		/* long ones are looked at less often: after a tenth of the time they took so far, 50 us to 2 ms */
++		uint64_t us = (now - start) / 10 / NSEC_PER_USEC;
++		assert_wait_timeout((event_t)&wait_channel, THREAD_UNINT,
++		    (uint32_t)(us < 50 ? 50 : us > 2000 ? 2000 : us), NSEC_PER_USEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++	return ret;
++}
+ 
+ uint64_t linux64_disk_size(void);
+ long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
+@@ -419,7 +456,7 @@
+ 		if (write) {
+ 			memcpy(xnulinux_host->disk_bounce, (char *)buffer + done, piece);
+ 		}
+-		moved = xnulinux_host->disk_io(write ? 1 : 0, piece, offset + done);
++		moved = xnulinux_disk_request(write ? 1 : 0, piece, offset + done);
+ 		if (moved <= 0) {
+ 			break;
+ 		}
+@@ -441,7 +478,10 @@
+ 	if (linux64_disk_size() == 0) {
+ 		return -1;
+ 	}
+-	return (long)xnulinux_host->disk_io(2, 0, 0);
++	lck_mtx_lock(&xnulinux_flush_lock);
++	long ret = (long)xnulinux_disk_request(2, 0, 0);
++	lck_mtx_unlock(&xnulinux_flush_lock);
++	return ret;
+ }
+ 
+ /*

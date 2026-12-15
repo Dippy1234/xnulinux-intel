@@ -1,0 +1,90 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -395,25 +395,19 @@
+ static LCK_MTX_DECLARE(xnulinux_flush_lock, &xnulinux_disk_grp);
+ 
+ /*
+- * One request (op: 0 read, 1 write, 2 flush). Where this thread may wait, the host is asked to do it meanwhile
+- * (disk_io(8 + op), then disk_io(16 or 17) until that is not -EINPROGRESS) and this CPU goes on taking interrupts:
+- * one stopped in the host for the whole request answers no TLB shootdown. Otherwise, and with a host that does not
+- * know this (-EINVAL), disk_io(op) as before.
++ * Waits for what the host was asked to start: until result(arg) is not -EINPROGRESS, with this CPU taking interrupts.
++ * One caller at a time for each arg.
+  */
+ static long long
+-xnulinux_disk_request(int op, unsigned long long length, unsigned long long offset)
++xnulinux_wait_for_host(long long (*result)(unsigned long long), unsigned long long arg)
+ {
+ 	static int wait_channel;
+ 	long long ret;
+ 	uint64_t start, spin, now;
+ 
+-	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0 ||
+-	    xnulinux_host->disk_io(8 + op, length, offset) != 0) {
+-		return xnulinux_host->disk_io(op, length, offset);
+-	}
+ 	start = mach_absolute_time();
+ 	nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &spin);
+-	while ((ret = xnulinux_host->disk_io(op == 2 ? 17 : 16, 0, 0)) == -115 /* EINPROGRESS */) {
++	while ((ret = result(arg)) == -115 /* EINPROGRESS */) {
+ 		now = mach_absolute_time();
+ 		if (now - start < spin) {
+ 			for (int i = 0; i < 40; i++) {
+@@ -430,6 +424,28 @@
+ 	return ret;
+ }
+ 
++static long long
++xnulinux_disk_result(unsigned long long op)
++{
++	return xnulinux_host->disk_io((int)op, 0, 0);
++}
++
++/*
++ * One request (op: 0 read, 1 write, 2 flush). Where this thread may wait, the host is asked to do it meanwhile
++ * (disk_io(8 + op), then disk_io(16 or 17) until that is not -EINPROGRESS) and this CPU goes on taking interrupts:
++ * one stopped in the host for the whole request answers no TLB shootdown. Otherwise, and with a host that does not
++ * know this (-EINVAL), disk_io(op) as before.
++ */
++static long long
++xnulinux_disk_request(int op, unsigned long long length, unsigned long long offset)
++{
++	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0 ||
++	    xnulinux_host->disk_io(8 + op, length, offset) != 0) {
++		return xnulinux_host->disk_io(op, length, offset);
++	}
++	return xnulinux_wait_for_host(xnulinux_disk_result, op == 2 ? 17 : 16);
++}
++
+ uint64_t linux64_disk_size(void);
+ long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
+ long linux64_disk_sync(void);
+@@ -493,6 +509,12 @@
+ 
+ long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+ 
++static long long
++xnulinux_hc_result(unsigned long long poll)
++{
++	return xnulinux_host->hostcall(poll, 0);
++}
++
+ long
+ linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max)
+ {
+@@ -511,7 +533,13 @@
+ 	if (len) {
+ 		memcpy(xnulinux_host->hostcall_bounce, req, len);
+ 	}
+-	r = xnulinux_host->hostcall(len, max);
++	/* as the disk's requests: the GPU's service may take long, and a CPU that waits in the host answers no other */
++	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0 ||
++	    xnulinux_host->hostcall(XNULINUX_X86_HC_START | len, max) != 0) {
++		r = xnulinux_host->hostcall(len, max);
++	} else {
++		r = xnulinux_wait_for_host(xnulinux_hc_result, XNULINUX_X86_HC_POLL);
++	}
+ 	if (r > 0 && reply != NULL) {
+ 		unsigned long n = (unsigned long)r <= max ? (unsigned long)r : max;
+ 		memcpy(reply, xnulinux_host->hostcall_bounce, n);

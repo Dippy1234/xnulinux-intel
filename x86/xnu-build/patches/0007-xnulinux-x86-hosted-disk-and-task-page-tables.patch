@@ -1,0 +1,111 @@
+diff --git a/libkern/libkern/amfi/amfi.h b/libkern/libkern/amfi/amfi.h
+index 02e4228..f657de4 100644
+--- a/libkern/libkern/amfi/amfi.h
++++ b/libkern/libkern/amfi/amfi.h
+@@ -258,7 +258,9 @@ typedef struct _TrustCacheInterface {
+ 
+ 	/* k27: macOS 27's AMFI registers interface version 5, which appends this (variable-length CDHash query); everything after
+ 	 * TrustCache in amfi_t moves by its size */
++#if !XNULINUX_X86	/* xnulinux x86: macOS 26's AMFI (interface version 4) has no such member */
+ 	queryWithLength_t queryWithLength;
++#endif
+ } TrustCacheInterface_t;
+ 
+ #define APPLE_FEATURE_MTE 1
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index 9c29df9..884eb53 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -381,3 +381,66 @@ void
+ pal_preemption_assert(void)
+ {
+ }
++
++#if XNULINUX_X86
++#include <xnulinux_x86/xnulinux_x86_host.h>
++#include <kern/locks.h>
++
++/*
++ * Hosted by Linux: the disk behind XnuDisk (kexts/XnuDisk), with the arm64 port's interface (linux64_disk_*), through
++ * the host. Data moves through the host's buffer, which both worlds see; one request at a time.
++ */
++static LCK_GRP_DECLARE(xnulinux_disk_grp, "xnulinux_disk");
++static LCK_MTX_DECLARE(xnulinux_disk_lock, &xnulinux_disk_grp);
++
++uint64_t linux64_disk_size(void);
++long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
++long linux64_disk_sync(void);
++
++uint64_t
++linux64_disk_size(void)
++{
++	return xnulinux_host != NULL && xnulinux_host->disk_io != NULL ? xnulinux_host->disk_size : 0;
++}
++
++long
++linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset)
++{
++	unsigned long done = 0;
++
++	if (linux64_disk_size() == 0) {
++		return -1;
++	}
++	lck_mtx_lock(&xnulinux_disk_lock);
++	while (done < length) {
++		unsigned long piece = MIN(length - done, (unsigned long)xnulinux_host->disk_bounce_size);
++		long long moved;
++
++		if (write) {
++			memcpy(xnulinux_host->disk_bounce, (char *)buffer + done, piece);
++		}
++		moved = xnulinux_host->disk_io(write ? 1 : 0, piece, offset + done);
++		if (moved <= 0) {
++			break;
++		}
++		if (!write) {
++			memcpy((char *)buffer + done, xnulinux_host->disk_bounce, (size_t)moved);
++		}
++		done += (unsigned long)moved;
++		if ((unsigned long)moved < piece) {
++			break;
++		}
++	}
++	lck_mtx_unlock(&xnulinux_disk_lock);
++	return (long)done;
++}
++
++long
++linux64_disk_sync(void)
++{
++	if (linux64_disk_size() == 0) {
++		return -1;
++	}
++	return (long)xnulinux_host->disk_io(2, 0, 0);
++}
++#endif /* XNULINUX_X86 */
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index 1827a78..f495314 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -1718,6 +1718,21 @@ pmap_create_options(
+ #endif
+ 		pml4_entry_t    *pml4u = pmap64_user_pml4(p, 0ULL);
+ 		pml4u[KERNEL_DBLMAP_PML4_INDEX] = kpml4[KERNEL_DBLMAP_PML4_INDEX];
++#if XNULINUX_X86
++		{
++			/*
++			 * Hosted by Linux: the whole kernel half, Linux's slots too (its direct map, vmalloc space, the CPU
++			 * entry area with its GDT and TSS, the world switch's window), which XNU's kernel pmap took in vstart
++			 * (Idle_PTs_init). Without them the first interrupt or fault under a task's CR3 cannot reach Linux.
++			 */
++			extern struct xnulinux_x86_host *xnulinux_host;
++			if (xnulinux_host != NULL) {
++				for (i = NPML4PG / 2; i < NPML4PG; i++) {
++					pml4[i] = kpml4[i];
++				}
++			}
++		}
++#endif
+ 	}
+ 
+ #if MACH_ASSERT

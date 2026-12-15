@@ -1,30 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! C ABI bridge over `metal2vulkan` and `metal2vulkan-runtime` for xnulinux CPU Metal.
 
-use metal2vulkan::bind::SamplerDescriptor;
+use metal2vulkan::bind::{
+    RateMapDescriptor, RateMapLayerDescriptor, SamplerDescriptor, TileMapping,
+};
+use metal2vulkan::device::RenderLoweringPolicy;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::metal::{
     BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType,
-    FunctionOptions, IndexType, PixelFormat, PrimitiveType, RenderStages, ResourceUsage,
+    DepthClipMode, FunctionOptions, IndexType, IndirectCommandType, PixelFormat,
+    PrimitiveTopologyClass, PrimitiveType, RenderStages, ResourceUsage, TriangleFillMode,
     SamplerAddressMode, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
-    TextureUsage, VertexFormat, VertexStepFunction, Winding,
+    TextureSwizzle, TextureSwizzleChannels, TextureUsage, VertexFormat, VertexStepFunction, Winding,
 };
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunctions,
-    RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
-    VertexBufferLayoutDescriptor, VertexDescriptor,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, LinkedFunctions,
+    MeshPipelineDescriptor, RenderPipelineDescriptor, StageSource, TileRenderPipelineDescriptor,
+    VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    ArgumentEncoder, BlitCommandEncoder, BlitOption, Buffer, ClearColor, CommandBuffer,
+    ArgumentEncoder, BlitCommandEncoder, BlitOption, Buffer, BufferContents, BufferDescriptor, ClearColor, CommandBuffer,
     CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, Deallocator,
-    DepthStencilState, Device, DeviceOptions, Event, EventRef, Fence, Function,
-    FunctionDescriptor, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
-    Library, LoadAction, Origin,
-    PipelineOptions, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState,
-    ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
-    SharedEventHandle, SharedEventListener, Size, StoreAction, SurfaceYCbCrMatrix, Texture,
-    TextureDescriptor, Viewport,
+    Coordinate2D, DepthStencilState, Device, DeviceOptions, DynamicLibrary, Event, EventRef, Fence,
+    Function, FunctionDescriptor, Heap, HeapDescriptor, HeapType, HostBacking, HostMemory,
+    IndirectCommandBuffer, IndirectCommandBufferDescriptor, IoSurfacePlane, IoSurfaceYCbCr,
+    Library, LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, Origin,
+    PipelineOptions, RasterizationRateMap, Region, RenderCommandEncoder, RenderPassDescriptor,
+    RenderPipelineState, ResourceOptions, ResourceRef, ResourceStateCommandEncoder, SamplePosition,
+    SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent, SharedEventHandle,
+    SharedEventListener, Size, SparsePageSize, StoreAction, StoreActionOptions, SurfaceYCbCrMatrix,
+    Texture, TextureDescriptor, TextureLevelQuery, VertexAmplificationViewMapping, Viewport,
+    VisibilityResultMode,
 };
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -37,8 +44,17 @@ thread_local! {
     static LAST_ERR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether every failed call is printed on stderr (`XNU_CPU_METAL_TRACE`).
+fn trace_errors() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XNU_CPU_METAL_TRACE").is_some())
+}
+
 fn set_error(msg: impl Into<String>) {
     let s = msg.into();
+    if trace_errors() {
+        eprintln!("xm2v: {s}");
+    }
     LAST_ERR.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
@@ -139,13 +155,7 @@ fn raw_load(v: u64) -> Result<LoadAction, String> {
 }
 
 fn raw_store(v: u64) -> Result<StoreAction, String> {
-    match v {
-        0 => Ok(StoreAction::DontCare),
-        1 => Ok(StoreAction::Store),
-        2 => Ok(StoreAction::MultisampleResolve),
-        3 => Ok(StoreAction::StoreAndMultisampleResolve),
-        _ => Err(format!("invalid store_action: {v}")),
-    }
+    StoreAction::from_raw(v).map_err(|e| format!("store_action: {e:?}"))
 }
 
 /* ---- C descriptor structs ---- */
@@ -162,6 +172,8 @@ pub struct Xm2vTextureDesc {
     pub array_length: u64,
     pub resource_options: u64,
     pub usage: u64,
+    /// `MTLTextureSwizzleChannels`: a byte each, red lowest
+    pub swizzle: u32,
 }
 
 #[repr(C)]
@@ -203,6 +215,10 @@ pub struct Xm2vRenderPipelineDesc {
     pub depth_attachment_pixel_format: u64,
     pub stencil_attachment_pixel_format: u64,
     pub sample_count: u64,
+    pub alpha_to_coverage: bool,
+    pub alpha_to_one: bool,
+    pub rasterization_enabled: bool,
+    pub input_primitive_topology: u64,
     pub vertex_linked_functions: *const *mut Function,
     pub vertex_linked_function_count: u32,
     pub vertex_private_linked_functions: *const *mut Function,
@@ -217,13 +233,25 @@ pub struct Xm2vRenderPipelineDesc {
     pub vertex_layout_count: u32,
 }
 
+/// One attachment of a render pass: its texture, what it resolves into, and its actions.
 #[repr(C)]
-pub struct Xm2vRenderPassColorAttachment {
+pub struct Xm2vRenderPassAttachment {
     pub texture: *mut Texture,
     pub level: u64,
     pub slice: u64,
+    pub depth_plane: u64,
+    pub resolve_texture: *mut Texture,
+    pub resolve_level: u64,
+    pub resolve_slice: u64,
+    pub resolve_depth_plane: u64,
     pub load_action: u64,
     pub store_action: u64,
+    pub store_action_options: u64,
+}
+
+#[repr(C)]
+pub struct Xm2vRenderPassColorAttachment {
+    pub at: Xm2vRenderPassAttachment,
     pub clear_r: f64,
     pub clear_g: f64,
     pub clear_b: f64,
@@ -234,14 +262,37 @@ pub struct Xm2vRenderPassColorAttachment {
 pub struct Xm2vRenderPassDesc {
     pub color_attachment_count: u32,
     pub color_attachments: [Xm2vRenderPassColorAttachment; 8],
-    pub depth_texture: *mut Texture,
-    pub depth_load_action: u64,
-    pub depth_store_action: u64,
+    pub depth: Xm2vRenderPassAttachment,
     pub clear_depth: f64,
-    pub stencil_texture: *mut Texture,
-    pub stencil_load_action: u64,
-    pub stencil_store_action: u64,
+    pub depth_resolve_filter: u64,
+    pub stencil: Xm2vRenderPassAttachment,
     pub clear_stencil: u32,
+    pub stencil_resolve_filter: u64,
+    pub visibility_result_buffer: *mut Buffer,
+    pub render_target_array_length: u64,
+    pub render_target_width: u64,
+    pub render_target_height: u64,
+    pub default_raster_sample_count: u64,
+}
+
+/// `MTLViewport`, as Metal lays it out.
+#[repr(C)]
+pub struct Xm2vViewport {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub znear: f64,
+    pub zfar: f64,
+}
+
+/// `MTLScissorRect`, as Metal lays it out.
+#[repr(C)]
+pub struct Xm2vScissorRect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
 }
 
 #[repr(C)]
@@ -326,14 +377,21 @@ pub extern "C" fn xm2v_device_open_direct(
             }
         }
         let mut opts = DeviceOptions::default();
+        if !std::path::Path::new("/var/tmp/xnu-cpu-metal-at-call").exists() {
+            opts.policy.render_lowering = RenderLoweringPolicy::Worker;
+        }
         if let Some(loader) = cstr_opt(loader_path) {
             opts.loader = Some(PathBuf::from(loader));
         }
         if use_direct {
             opts.direct_driver_pfn = Some(direct_driver_pfn as usize);
         }
-        if let Some(cache) = cstr_opt(cache_dir) {
-            let mut sc = ShaderCacheOptions::in_directory(cache);
+        {
+            // No directory: the shaders are kept in memory alone
+            let mut sc = match cstr_opt(cache_dir) {
+                Some(cache) => ShaderCacheOptions::in_directory(cache),
+                None => ShaderCacheOptions::in_memory(),
+            };
             let disk_mb: u64 = std::env::var("XNU_CPU_METAL_CACHE_MAX_MB")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -406,6 +464,17 @@ pub extern "C" fn xm2v_device_max_threads_per_threadgroup(
 #[no_mangle]
 pub extern "C" fn xm2v_device_supports_family(dev: *const Device, family: i64) -> bool {
     guard(false, || Ok(get(dev)?.supports_family(family)))
+}
+
+/// `supportsTextureSampleCount:`
+#[no_mangle]
+pub extern "C" fn xm2v_device_supports_texture_sample_count(dev: *const Device, count: u64) -> bool {
+    guard(false, || {
+        get(dev)?
+            .properties()
+            .supports_texture_sample_count(count)
+            .map_err(|e| format!("supports_texture_sample_count: {e:?}"))
+    })
 }
 
 /* ---- Buffers ---- */
@@ -485,7 +554,19 @@ fn build_texture_descriptor(d: &Xm2vTextureDesc) -> Result<TextureDescriptor, St
     td.array_length = d.array_length.max(1);
     td.resource_options = raw_opts(d.resource_options)?;
     td.usage = raw_enum::<TextureUsage>(d.usage, "TextureUsage")?;
+    td.swizzle = swizzle_channels(d.swizzle)?;
     Ok(td)
+}
+
+/// `MTLTextureSwizzleChannels` as the header packs it: a byte each, red lowest.
+fn swizzle_channels(v: u32) -> Result<TextureSwizzleChannels, String> {
+    let one = |shift: u32| raw_enum::<TextureSwizzle>(u64::from((v >> shift) & 0xff), "TextureSwizzle");
+    Ok(TextureSwizzleChannels {
+        red: one(0)?,
+        green: one(8)?,
+        blue: one(16)?,
+        alpha: one(24)?,
+    })
 }
 
 #[no_mangle]
@@ -520,6 +601,27 @@ pub extern "C" fn xm2v_buffer_new_no_copy_dealloc(
         });
         let buf = unsafe { dev.new_buffer_with_bytes_no_copy(hm, length, opts, dealloc) }
             .map_err(|e| format!("new_buffer_no_copy: {e:?}"))?;
+        Ok(boxed(buf))
+    })
+}
+
+/// The pages of an IOSurface as a buffer. Nothing reads the bytes between the rows of a surface, so a render pass may change
+/// them: a window whose rows end inside a line of the CPU's cache is then drawn in place too
+/// (`BufferDescriptor::padding_unobserved`). Textures over it must be as wide as the surface's plane.
+#[no_mangle]
+pub extern "C" fn xm2v_buffer_new_surface(dev: *mut Device, ptr: *mut c_void, length: u64) -> *mut Buffer {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let nn = NonNull::new(ptr.cast::<u8>()).ok_or_else(|| "null ptr".to_string())?;
+        let contents = BufferContents::NoCopy {
+            memory: unsafe { HostMemory::new(nn) },
+            deallocator: None,
+            keep_alive: None,
+        };
+        let desc = BufferDescriptor::new(length, raw_opts(0)?, contents).with_padding_unobserved();
+        let buf = dev
+            .new_buffer_with_descriptor(desc)
+            .map_err(|e| format!("new_buffer_surface: {e:?}"))?;
         Ok(boxed(buf))
     })
 }
@@ -616,6 +718,33 @@ pub extern "C" fn xm2v_buffer_new_texture_with_iosurface_ycbcr(
     })
 }
 
+/// `newTextureWithDescriptor:iosurface:plane:` over the buffer that stands for the surface.
+#[no_mangle]
+pub extern "C" fn xm2v_buffer_new_texture_with_iosurface_plane(
+    buf: *mut Buffer,
+    desc: *const Xm2vTextureDesc,
+    offset: u64,
+    bytes_per_row: u64,
+    planar: bool,
+) -> *mut Texture {
+    guard(std::ptr::null_mut(), || {
+        let buf = get(buf)?;
+        let td = build_texture_descriptor(get(desc)?)?;
+        let tex = buf
+            .new_texture_with_iosurface_plane(&td, IoSurfacePlane::new(offset, bytes_per_row, planar))
+            .map_err(|e| {
+                format!("buffer.new_texture_with_iosurface_plane(fmt={:?} off={offset} bpr={bytes_per_row}): {e:?}", td.pixel_format)
+            })?;
+        Ok(boxed(tex))
+    })
+}
+
+/// Whether the GPU uses the no-copy buffer's own pages.
+#[no_mangle]
+pub extern "C" fn xm2v_buffer_imported(buf: *const Buffer) -> bool {
+    guard(false, || Ok(get(buf)?.host_backing() == Some(HostBacking::ImportedByPointer)))
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_buffer_release(buf: *mut Buffer) {
     release(buf);
@@ -692,6 +821,35 @@ pub extern "C" fn xm2v_texture_new_view(
     })
 }
 
+/// `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`
+#[no_mangle]
+pub extern "C" fn xm2v_texture_new_view_with_swizzle(
+    tex: *mut Texture,
+    pixel_format: u64,
+    texture_type: u64,
+    level_start: u64,
+    level_len: u64,
+    slice_start: u64,
+    slice_len: u64,
+    swizzle: u32,
+) -> *mut Texture {
+    guard(std::ptr::null_mut(), || {
+        let tex = get(tex)?;
+        let pf: PixelFormat = raw_enum(pixel_format, "PixelFormat")?;
+        let tt: TextureType = raw_enum(texture_type, "TextureType")?;
+        let view = tex
+            .new_texture_view_with_swizzle(
+                pf,
+                tt,
+                level_start..level_start.saturating_add(level_len),
+                slice_start..slice_start.saturating_add(slice_len),
+                swizzle_channels(swizzle)?,
+            )
+            .map_err(|e| format!("new_texture_view_with_swizzle: {e:?}"))?;
+        Ok(boxed(view))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_texture_release(tex: *mut Texture) {
     release(tex);
@@ -700,6 +858,25 @@ pub extern "C" fn xm2v_texture_release(tex: *mut Texture) {
 #[no_mangle]
 pub extern "C" fn xm2v_texture_gpu_resource_id(tex: *const Texture) -> u64 {
     guard(0, || Ok(get(tex)?.gpu_resource_id().0))
+}
+
+/// The bytes `replaceRegion:` and `getBytes:` touch for a region of `[w, h, d]` texels of `tex`: those calls give
+/// no length. A pitch of 0 means the bytes themselves; a PVRTC level takes its bytes whole.
+fn region_bytes(tex: &Texture, [w, h, d]: [u64; 3], bytes_per_row: u64, bytes_per_image: u64) -> u64 {
+    let format = u64::from(u32::from(tex.pixel_format()));
+    let info = tex
+        .device()
+        .texture_level_info(&TextureLevelQuery::plane_2d(format, w.max(1), h.max(1)));
+    let pvrtc = (160..=167).contains(&format);
+    let (across, rows) = match pvrtc {
+        true => (info.blocks_across.max(2), info.blocks_down.max(2)),
+        false => (info.blocks_across, info.blocks_down.max(1)),
+    };
+    let row = across * info.bytes_per_block;
+    let pitch = if bytes_per_row == 0 || pvrtc { row } else { bytes_per_row };
+    let image = pitch * (rows - 1) + row;
+    let step = if bytes_per_image == 0 { pitch * rows } else { bytes_per_image };
+    step * (d.max(1) - 1) + image
 }
 
 #[no_mangle]
@@ -722,17 +899,74 @@ pub extern "C" fn xm2v_texture_replace_region(
         if bytes.is_null() {
             return Err("null bytes".to_string());
         }
-        let total = if bytes_per_image > 0 {
-            bytes_per_image * d.max(1)
-        } else {
-            bytes_per_row * h.max(1) * d.max(1)
-        };
+        let total = region_bytes(tex, [w, h, d], bytes_per_row, bytes_per_image);
         let src = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), total as usize) };
         let region = Region::new_3d(x, y, z, w, h, d);
         tex.replace_region(region, mip_level, slice, src, bytes_per_row, bytes_per_image)
             .map_err(|e| format!("replace_region: {e:?}"))?;
         Ok(true)
     })
+}
+
+/// `getBytes` of a multisampled texture: each pixel's samples one after another, a row every `bytes_per_row` (with 0,
+/// each row over the one before), a combined depth/stencil format its depth alone, whatever the storage mode
+/// (measured on an M4 Max, macOS 27.2). The runtime moves samples out of an image by a blit alone.
+fn get_samples(
+    tex: &Texture,
+    out: *mut u8,
+    bytes_per_row: u64,
+    [x, y, w, h]: [u64; 4],
+    level: u64,
+    slice: u64,
+) -> Result<(), String> {
+    static QUEUE: OnceLock<CommandQueue> = OnceLock::new();
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let dev = tex.device();
+    let (texel, option) = match tex.pixel_format() {
+        PixelFormat::Depth32FloatStencil8 => (4, BlitOption::DepthFromDepthStencil),
+        format => {
+            let format = u64::from(u32::from(format));
+            (dev.texture_level_info(&TextureLevelQuery::plane_2d(format, 1, 1)).bytes_per_block, BlitOption::None)
+        }
+    };
+    let row = w * tex.sample_count() * texel;
+    let buf = dev.new_buffer(row * h, raw_opts(0)?).map_err(|e| format!("get_bytes: new_buffer: {e:?}"))?;
+    let queue = match QUEUE.get() {
+        Some(q) => q,
+        None => {
+            let q = dev.new_command_queue().map_err(|e| format!("get_bytes: new_command_queue: {e:?}"))?;
+            QUEUE.get_or_init(|| q)
+        }
+    };
+    let cb = queue.command_buffer().map_err(|e| format!("get_bytes: command_buffer: {e:?}"))?;
+    let mut enc = cb.blit_command_encoder().map_err(|e| format!("get_bytes: blit_command_encoder: {e:?}"))?;
+    enc.copy_from_texture_to_buffer(
+        tex,
+        slice,
+        level,
+        Origin::new(x, y, 0),
+        Size::new(w, h, 1),
+        &buf,
+        0,
+        row,
+        row * h,
+        option,
+    )
+    .map_err(|e| format!("get_bytes: copy_from_texture_to_buffer: {e:?}"))?;
+    enc.end_encoding().map_err(|e| format!("get_bytes: end_encoding: {e:?}"))?;
+    cb.commit().map_err(|e| format!("get_bytes: commit: {e:?}"))?;
+    let _ = cb.wait_until_completed();
+    if cb.status() != CommandBufferStatus::Completed {
+        return Err(format!("get_bytes: the copy of the samples ended {:?}", cb.status()));
+    }
+    let src = buf.contents().ok_or("get_bytes: the samples' buffer has no contents")?.as_ptr().cast::<u8>();
+    for r in 0..h {
+        // SAFETY: the buffer holds `h` rows of `row` bytes; the caller's bytes hold each row at `bytes_per_row`.
+        unsafe { std::ptr::copy(src.add((r * row) as usize), out.add((r * bytes_per_row) as usize), row as usize) };
+    }
+    Ok(())
 }
 
 #[no_mangle]
@@ -755,11 +989,11 @@ pub extern "C" fn xm2v_texture_get_bytes(
         if out_bytes.is_null() {
             return Err("null out_bytes".to_string());
         }
-        let total = if bytes_per_image > 0 {
-            bytes_per_image * d.max(1)
-        } else {
-            bytes_per_row * h.max(1) * d.max(1)
-        };
+        if tex.sample_count() > 1 {
+            return get_samples(tex, out_bytes.cast::<u8>(), bytes_per_row, [x, y, w, h], mip_level, slice)
+                .map(|()| true);
+        }
+        let total = region_bytes(tex, [w, h, d], bytes_per_row, bytes_per_image);
         let dst = unsafe { std::slice::from_raw_parts_mut(out_bytes.cast::<u8>(), total as usize) };
         let region = Region::new_3d(x, y, z, w, h, d);
         tex.get_bytes(dst, bytes_per_row, bytes_per_image, region, mip_level, slice)
@@ -1332,6 +1566,11 @@ pub extern "C" fn xm2v_render_pipeline_new(
         if d.sample_count > 1 {
             rpd.raster_sample_count = d.sample_count as u32;
         }
+        rpd.alpha_to_coverage = d.alpha_to_coverage;
+        rpd.alpha_to_one = d.alpha_to_one;
+        rpd.rasterization_enabled = d.rasterization_enabled;
+        rpd.input_primitive_topology =
+            raw_enum::<PrimitiveTopologyClass>(d.input_primitive_topology, "PrimitiveTopologyClass")?;
         if (d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null())
             || (d.vertex_layout_count > 0 && !d.vertex_layouts.is_null())
         {
@@ -1495,9 +1734,17 @@ pub extern "C" fn xm2v_command_buffer_release(cb: *mut CommandBuffer) {
 #[no_mangle]
 pub extern "C" fn xm2v_command_buffer_commit(cb: *mut CommandBuffer) -> bool {
     guard(false, || {
-        get(cb)?
-            .commit()
-            .map_err(|e| format!("commit: {e:?}"))?;
+        let cb = get(cb)?;
+        cb.commit().map_err(|e| format!("commit: {e:?}"))?;
+        static COMMIT_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if (COMMIT_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 63) == 0 {
+            let trig = std::path::Path::new("/var/tmp/xnu-cpu-metal-counts");
+            if trig.exists() {
+                let _ = std::fs::remove_file(trig);
+                let txt = format!("{:#?}\n", cb.device().work_counts());
+                let _ = std::fs::write("/var/tmp/xnu-cpu-metal-counts.out", txt);
+            }
+        }
         Ok(true)
     })
 }
@@ -1798,6 +2045,24 @@ pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups(
     })
 }
 
+/// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups_indirect(
+    enc: *mut ComputeCommandEncoder,
+    indirect: *mut Buffer,
+    indirect_offset: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .dispatch_threadgroups_indirect(get(indirect)?, indirect_offset, Size::new(tx, ty, tz))
+            .map_err(|e| format!("dispatch_threadgroups_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_dispatch_threads(
     enc: *mut ComputeCommandEncoder,
@@ -1863,31 +2128,56 @@ pub extern "C" fn xm2v_render_encoder_new(
         let cb = get(cb)?;
         let d = get(desc)?;
         let mut rpd = RenderPassDescriptor::new();
+        // The fields every kind of attachment has
+        macro_rules! attachment {
+            ($att:expr, $a:expr) => {{
+                let a: &Xm2vRenderPassAttachment = $a;
+                $att.texture = Some(get(a.texture)?.clone());
+                $att.level = a.level;
+                $att.slice = a.slice;
+                $att.depth_plane = a.depth_plane;
+                if !a.resolve_texture.is_null() {
+                    $att.resolve_texture = Some(get(a.resolve_texture)?.clone());
+                    $att.resolve_level = a.resolve_level;
+                    $att.resolve_slice = a.resolve_slice;
+                    $att.resolve_depth_plane = a.resolve_depth_plane;
+                }
+                $att.load_action = raw_load(a.load_action)?;
+                $att.store_action = raw_store(a.store_action)?;
+                $att.store_action_options = StoreActionOptions::from_raw(a.store_action_options)
+                    .map_err(|e| format!("store_action_options: {e:?}"))?;
+            }};
+        }
         let count = (d.color_attachment_count as usize).min(8);
         for i in 0..count {
             let ca = &d.color_attachments[i];
-            if !ca.texture.is_null() {
+            if !ca.at.texture.is_null() {
                 let att = &mut rpd.color_attachments[i];
-                att.texture = Some(get(ca.texture)?.clone());
-                att.level = ca.level;
-                att.slice = ca.slice;
-                att.load_action = raw_load(ca.load_action)?;
-                att.store_action = raw_store(ca.store_action)?;
+                attachment!(att, &ca.at);
                 att.clear_color = ClearColor::new(ca.clear_r, ca.clear_g, ca.clear_b, ca.clear_a);
             }
         }
-        if !d.depth_texture.is_null() {
-            rpd.depth_attachment.texture = Some(get(d.depth_texture)?.clone());
-            rpd.depth_attachment.load_action = raw_load(d.depth_load_action)?;
-            rpd.depth_attachment.store_action = raw_store(d.depth_store_action)?;
+        if !d.depth.texture.is_null() {
+            attachment!(rpd.depth_attachment, &d.depth);
             rpd.depth_attachment.clear_depth = d.clear_depth;
+            rpd.depth_attachment.depth_resolve_filter =
+                MultisampleDepthResolveFilter::from_raw(d.depth_resolve_filter)
+                    .map_err(|e| format!("depth_resolve_filter: {e:?}"))?;
         }
-        if !d.stencil_texture.is_null() {
-            rpd.stencil_attachment.texture = Some(get(d.stencil_texture)?.clone());
-            rpd.stencil_attachment.load_action = raw_load(d.stencil_load_action)?;
-            rpd.stencil_attachment.store_action = raw_store(d.stencil_store_action)?;
+        if !d.stencil.texture.is_null() {
+            attachment!(rpd.stencil_attachment, &d.stencil);
             rpd.stencil_attachment.clear_stencil = d.clear_stencil;
+            rpd.stencil_attachment.stencil_resolve_filter =
+                MultisampleStencilResolveFilter::from_raw(d.stencil_resolve_filter)
+                    .map_err(|e| format!("stencil_resolve_filter: {e:?}"))?;
         }
+        if !d.visibility_result_buffer.is_null() {
+            rpd.visibility_result_buffer = Some(get(d.visibility_result_buffer)?.clone());
+        }
+        rpd.render_target_array_length = d.render_target_array_length;
+        rpd.render_target_width = d.render_target_width;
+        rpd.render_target_height = d.render_target_height;
+        rpd.default_raster_sample_count = d.default_raster_sample_count;
         let enc = cb
             .render_command_encoder(&rpd)
             .map_err(|e| format!("render_command_encoder: {e:?}"))?;
@@ -1990,6 +2280,198 @@ pub extern "C" fn xm2v_render_encoder_set_scissor(
                 height: h,
             })
             .map_err(|e| format!("set_scissor_rect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setViewports:count:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_viewports(
+    enc: *mut RenderCommandEncoder,
+    viewports: *const Xm2vViewport,
+    count: u64,
+) -> bool {
+    guard(false, || {
+        if viewports.is_null() {
+            return Err("set_viewports: no viewports".into());
+        }
+        let all: Vec<Viewport> = unsafe { std::slice::from_raw_parts(viewports, count as usize) }
+            .iter()
+            .map(|v| Viewport {
+                origin_x: v.x,
+                origin_y: v.y,
+                width: v.w,
+                height: v.h,
+                znear: v.znear,
+                zfar: v.zfar,
+            })
+            .collect();
+        get_mut(enc)?
+            .set_viewports(&all)
+            .map_err(|e| format!("set_viewports: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setScissorRects:count:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_scissor_rects(
+    enc: *mut RenderCommandEncoder,
+    rects: *const Xm2vScissorRect,
+    count: u64,
+) -> bool {
+    guard(false, || {
+        if rects.is_null() {
+            return Err("set_scissor_rects: no rectangles".into());
+        }
+        let all: Vec<ScissorRect> = unsafe { std::slice::from_raw_parts(rects, count as usize) }
+            .iter()
+            .map(|r| ScissorRect {
+                x: r.x,
+                y: r.y,
+                width: r.w,
+                height: r.h,
+            })
+            .collect();
+        get_mut(enc)?
+            .set_scissor_rects(&all)
+            .map_err(|e| format!("set_scissor_rects: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_depth_bias(
+    enc: *mut RenderCommandEncoder,
+    depth_bias: f32,
+    slope_scale: f32,
+    clamp: f32,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_depth_bias(depth_bias, slope_scale, clamp)
+            .map_err(|e| format!("set_depth_bias: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_triangle_fill_mode(
+    enc: *mut RenderCommandEncoder,
+    mode: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_triangle_fill_mode(raw_enum::<TriangleFillMode>(mode, "TriangleFillMode")?)
+            .map_err(|e| format!("set_triangle_fill_mode: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_depth_clip_mode(
+    enc: *mut RenderCommandEncoder,
+    mode: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_depth_clip_mode(raw_enum::<DepthClipMode>(mode, "DepthClipMode")?)
+            .map_err(|e| format!("set_depth_clip_mode: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setVisibilityResultMode:offset:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_visibility_result_mode(
+    enc: *mut RenderCommandEncoder,
+    mode: u64,
+    offset: u64,
+) -> bool {
+    guard(false, || {
+        let mode = VisibilityResultMode::from_raw(mode).map_err(|e| format!("visibility result mode: {e:?}"))?;
+        get_mut(enc)?
+            .set_visibility_result_mode(mode, offset)
+            .map_err(|e| format!("set_visibility_result_mode: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setColorStoreAction:atIndex:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_color_store_action(
+    enc: *mut RenderCommandEncoder,
+    action: u64,
+    index: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_color_store_action(raw_store(action)?, index as u32)
+            .map_err(|e| format!("set_color_store_action: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_depth_store_action(
+    enc: *mut RenderCommandEncoder,
+    action: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_depth_store_action(raw_store(action)?)
+            .map_err(|e| format!("set_depth_store_action: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_stencil_store_action(
+    enc: *mut RenderCommandEncoder,
+    action: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_stencil_store_action(raw_store(action)?)
+            .map_err(|e| format!("set_stencil_store_action: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `drawPrimitives:indirectBuffer:indirectBufferOffset:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_draw_primitives_indirect(
+    enc: *mut RenderCommandEncoder,
+    prim: u64,
+    indirect: *mut Buffer,
+    indirect_offset: u64,
+) -> bool {
+    guard(false, || {
+        let p: PrimitiveType = raw_enum(prim, "PrimitiveType")?;
+        get_mut(enc)?
+            .draw_primitives_indirect(p, get(indirect)?, indirect_offset)
+            .map_err(|e| format!("draw_primitives_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_draw_indexed_primitives_indirect(
+    enc: *mut RenderCommandEncoder,
+    prim: u64,
+    index_type: u64,
+    index_buf: *mut Buffer,
+    index_offset: u64,
+    indirect: *mut Buffer,
+    indirect_offset: u64,
+) -> bool {
+    guard(false, || {
+        let p: PrimitiveType = raw_enum(prim, "PrimitiveType")?;
+        let it: IndexType = raw_enum(index_type, "IndexType")?;
+        get_mut(enc)?
+            .draw_indexed_primitives_indirect(p, it, get(index_buf)?, index_offset, get(indirect)?, indirect_offset)
+            .map_err(|e| format!("draw_indexed_primitives_indirect: {e:?}"))?;
         Ok(true)
     })
 }
@@ -2344,6 +2826,17 @@ pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_buffer(
     })
 }
 
+/// An `MTLBlitOption` value: none, or one of its bits. Metal takes one at a time.
+fn blit_option(options: u64) -> Result<BlitOption, String> {
+    match options {
+        0 => Ok(BlitOption::None),
+        1 => Ok(BlitOption::DepthFromDepthStencil),
+        2 => Ok(BlitOption::StencilFromDepthStencil),
+        4 => Ok(BlitOption::RowLinearPVRTC),
+        other => Err(format!("blit options {other:#x}: not one MTLBlitOption")),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_texture(
     enc: *mut BlitCommandEncoder,
@@ -2360,8 +2853,10 @@ pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_texture(
     dx: u64,
     dy: u64,
     dz: u64,
+    options: u64,
 ) -> bool {
     guard(false, || {
+        let option = blit_option(options)?;
         get_mut(enc)?
             .copy_from_buffer_to_texture(
                 get(src)?,
@@ -2373,7 +2868,7 @@ pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_texture(
                 dst_slice,
                 dst_level,
                 Origin::new(dx, dy, dz),
-                BlitOption::None,
+                option,
             )
             .map_err(|e| format!("copy_from_buffer_to_texture: {e:?}"))?;
         Ok(true)
@@ -2396,8 +2891,10 @@ pub extern "C" fn xm2v_blit_encoder_copy_texture_to_buffer(
     dst_off: u64,
     dst_bpr: u64,
     dst_bpi: u64,
+    options: u64,
 ) -> bool {
     guard(false, || {
+        let option = blit_option(options)?;
         get_mut(enc)?
             .copy_from_texture_to_buffer(
                 get(src)?,
@@ -2409,7 +2906,7 @@ pub extern "C" fn xm2v_blit_encoder_copy_texture_to_buffer(
                 dst_off,
                 dst_bpr,
                 dst_bpi,
-                BlitOption::None,
+                option,
             )
             .map_err(|e| format!("copy_from_texture_to_buffer: {e:?}"))?;
         Ok(true)
@@ -2449,6 +2946,107 @@ pub extern "C" fn xm2v_blit_encoder_copy_texture_to_texture(
                 Origin::new(dx, dy, dz),
             )
             .map_err(|e| format!("copy_from_texture_to_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `copyFromTexture:toTexture:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_copy_texture(
+    enc: *mut BlitCommandEncoder,
+    src: *mut Texture,
+    dst: *mut Texture,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .copy_texture(get(src)?, get(dst)?)
+            .map_err(|e| format!("copy_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_copy_texture_slices(
+    enc: *mut BlitCommandEncoder,
+    src: *mut Texture,
+    src_slice: u64,
+    src_level: u64,
+    dst: *mut Texture,
+    dst_slice: u64,
+    dst_level: u64,
+    slice_count: u64,
+    level_count: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .copy_texture_slices(
+                get(src)?,
+                src_slice,
+                src_level,
+                get(dst)?,
+                dst_slice,
+                dst_level,
+                slice_count,
+                level_count,
+            )
+            .map_err(|e| format!("copy_texture_slices: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `optimizeContentsForGPUAccess:` (`for_gpu`) or `optimizeContentsForCPUAccess:`, of the whole texture
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_optimize_contents(
+    enc: *mut BlitCommandEncoder,
+    tex: *mut Texture,
+    for_gpu: bool,
+) -> bool {
+    guard(false, || {
+        let enc = get_mut(enc)?;
+        let tex = get(tex)?;
+        match for_gpu {
+            true => enc.optimize_contents_for_gpu_access(tex),
+            false => enc.optimize_contents_for_cpu_access(tex),
+        }
+        .map_err(|e| format!("optimize_contents: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `optimizeContentsForGPUAccess:slice:level:` (`for_gpu`) or `optimizeContentsForCPUAccess:slice:level:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_optimize_contents_slice_level(
+    enc: *mut BlitCommandEncoder,
+    tex: *mut Texture,
+    slice: u64,
+    level: u64,
+    for_gpu: bool,
+) -> bool {
+    guard(false, || {
+        let enc = get_mut(enc)?;
+        let tex = get(tex)?;
+        match for_gpu {
+            true => enc.optimize_contents_for_gpu_access_slice_level(tex, slice, level),
+            false => enc.optimize_contents_for_cpu_access_slice_level(tex, slice, level),
+        }
+        .map_err(|e| format!("optimize_contents_slice_level: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `synchronizeTexture:slice:level:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_synchronize_texture_slice_level(
+    enc: *mut BlitCommandEncoder,
+    tex: *mut Texture,
+    slice: u64,
+    level: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .synchronize_texture(get(tex)?, slice, level)
+            .map_err(|e| format!("synchronize_texture: {e:?}"))?;
         Ok(true)
     })
 }
@@ -2663,4 +3261,1402 @@ pub extern "C" fn xm2v_fence_new(dev: *mut Device) -> *mut Fence {
 #[no_mangle]
 pub extern "C" fn xm2v_fence_release(f: *mut Fence) {
     release(f);
+}
+
+/* ======================== Phase 3: Metal 4 / Mesh / Tile / ICB / Dynamic Libs / Strides ======================== */
+
+fn build_preloaded(libs: *const *mut DynamicLibrary, count: u32) -> Result<DynamicLibraries, String> {
+    let mut dl = DynamicLibraries::new();
+    if count > 0 && !libs.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts(libs, count as usize) };
+        for &p in slice {
+            if !p.is_null() {
+                dl = dl.with_preloaded(get(p)?.preloaded_library());
+            }
+        }
+    }
+    Ok(dl)
+}
+
+fn fill_color_attachment(ca: &Xm2vColorAttachmentDesc) -> Result<Option<ColorAttachmentDescriptor>, String> {
+    if ca.pixel_format == 0 {
+        return Ok(None);
+    }
+    let pf: PixelFormat = raw_enum(ca.pixel_format, "PixelFormat")?;
+    let mut cad = ColorAttachmentDescriptor::new(pf);
+    cad.blending_enabled = ca.blending_enabled;
+    if ca.blending_enabled {
+        cad.rgb_blend_operation = raw_enum::<BlendOperation>(ca.rgb_blend_op, "BlendOp")?;
+        cad.alpha_blend_operation = raw_enum::<BlendOperation>(ca.alpha_blend_op, "BlendOp")?;
+        cad.source_rgb_blend_factor = raw_enum::<BlendFactor>(ca.src_rgb_blend, "BlendFactor")?;
+        cad.destination_rgb_blend_factor = raw_enum::<BlendFactor>(ca.dst_rgb_blend, "BlendFactor")?;
+        cad.source_alpha_blend_factor = raw_enum::<BlendFactor>(ca.src_alpha_blend, "BlendFactor")?;
+        cad.destination_alpha_blend_factor = raw_enum::<BlendFactor>(ca.dst_alpha_blend, "BlendFactor")?;
+    }
+    cad.write_mask = raw_enum::<ColorWriteMask>(ca.write_mask, "ColorWriteMask")?;
+    Ok(Some(cad))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_dynamic_library_new(dev: *mut Device, lib: *mut Library) -> *mut DynamicLibrary {
+    guard(std::ptr::null_mut(), || {
+        let dl = get(dev)?
+            .new_dynamic_library(get(lib)?)
+            .map_err(|e| format!("new_dynamic_library: {e:?}"))?;
+        Ok(boxed(dl))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_dynamic_library_new_with_url(dev: *mut Device, path: *const c_char) -> *mut DynamicLibrary {
+    guard(std::ptr::null_mut(), || {
+        let p = unsafe { CStr::from_ptr(path) }.to_str().map_err(|e| format!("path: {e}"))?;
+        let dl = get(dev)?
+            .new_dynamic_library_with_url(std::path::Path::new(p))
+            .map_err(|e| format!("new_dynamic_library_with_url: {e:?}"))?;
+        Ok(boxed(dl))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_dynamic_library_release(dl: *mut DynamicLibrary) {
+    release(dl);
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_dynamic_library_install_name(dl: *const DynamicLibrary, out: *mut c_char, size: usize) -> usize {
+    guard(0, || {
+        let s = get(dl)?.install_name().as_bytes();
+        if !out.is_null() && size > 0 {
+            let n = s.len().min(size - 1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.as_ptr(), out as *mut u8, n);
+                *out.add(n) = 0;
+            }
+        }
+        Ok(s.len())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_dynamic_library_serialize(dl: *const DynamicLibrary, path: *const c_char) -> bool {
+    guard(false, || {
+        let p = unsafe { CStr::from_ptr(path) }.to_str().map_err(|e| format!("path: {e}"))?;
+        get(dl)?
+            .serialize_to_url(std::path::Path::new(p))
+            .map_err(|e| format!("serialize_to_url: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_compute_pipeline_new_ex(
+    dev: *mut Device,
+    f: *mut Function,
+    linked_fns: *const *mut Function,
+    linked_count: u32,
+    private_fns: *const *mut Function,
+    private_count: u32,
+    preloaded_libs: *const *mut DynamicLibrary,
+    preloaded_count: u32,
+    support_icb: bool,
+) -> *mut ComputePipelineState {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let f = get(f)?;
+        let linked = build_linked(linked_fns, linked_count, private_fns, private_count)?;
+        let preloaded = build_preloaded(preloaded_libs, preloaded_count)?;
+        let mut fd = f.function_descriptor();
+        if !linked.is_empty() {
+            fd = fd.with_linked(linked);
+        }
+        if !preloaded.preloaded.is_empty() {
+            fd = fd.with_libraries(preloaded);
+        }
+        let mut cpd = ComputePipelineDescriptor::new(StageSource::Function(fd));
+        cpd.support_indirect_command_buffers = support_icb;
+        let pso = dev
+            .new_compute_pipeline_state(&cpd, &PipelineOptions::default())
+            .map_err(|e| format!("compute pipeline ex: {e:?}"))?;
+        Ok(boxed(pso))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_pipeline_new_ex(
+    dev: *mut Device,
+    desc: *const Xm2vRenderPipelineDesc,
+    v_preloaded: *const *mut DynamicLibrary,
+    v_preloaded_count: u32,
+    f_preloaded: *const *mut DynamicLibrary,
+    f_preloaded_count: u32,
+    support_icb: bool,
+    max_vertex_amp: u32,
+) -> *mut RenderPipelineState {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let d = get(desc)?;
+        let vfn = get(d.vertex_function)?;
+        let vlinked = build_linked(
+            d.vertex_linked_functions, d.vertex_linked_function_count,
+            d.vertex_private_linked_functions, d.vertex_private_linked_function_count,
+        )?;
+        let vpre = build_preloaded(v_preloaded, v_preloaded_count)?;
+        let mut vfd = vfn.function_descriptor();
+        if !vlinked.is_empty() { vfd = vfd.with_linked(vlinked); }
+        if !vpre.preloaded.is_empty() { vfd = vfd.with_libraries(vpre); }
+        let mut rpd = RenderPipelineDescriptor::new(StageSource::Function(vfd));
+        if !d.fragment_function.is_null() {
+            let ffn = get(d.fragment_function)?;
+            let flinked = build_linked(
+                d.fragment_linked_functions, d.fragment_linked_function_count,
+                d.fragment_private_linked_functions, d.fragment_private_linked_function_count,
+            )?;
+            let fpre = build_preloaded(f_preloaded, f_preloaded_count)?;
+            let mut ffd = ffn.function_descriptor();
+            if !flinked.is_empty() { ffd = ffd.with_linked(flinked); }
+            if !fpre.preloaded.is_empty() { ffd = ffd.with_libraries(fpre); }
+            rpd.fragment = Some(StageSource::Function(ffd));
+        }
+        let count = (d.color_attachment_count as usize).min(8);
+        for i in 0..count {
+            rpd.color_attachments[i] = fill_color_attachment(&d.color_attachments[i])?;
+        }
+        if d.depth_attachment_pixel_format != 0 {
+            rpd.depth_format = Some(raw_enum(d.depth_attachment_pixel_format, "DepthFormat")?);
+        }
+        if d.stencil_attachment_pixel_format != 0 {
+            rpd.stencil_format = Some(raw_enum(d.stencil_attachment_pixel_format, "StencilFormat")?);
+        }
+        if d.sample_count > 1 { rpd.raster_sample_count = d.sample_count as u32; }
+        rpd.alpha_to_coverage = d.alpha_to_coverage;
+        rpd.alpha_to_one = d.alpha_to_one;
+        rpd.rasterization_enabled = d.rasterization_enabled;
+        rpd.input_primitive_topology = raw_enum::<PrimitiveTopologyClass>(d.input_primitive_topology, "PrimitiveTopologyClass")?;
+        rpd.support_indirect_command_buffers = support_icb;
+        rpd.max_vertex_amplification_count = max_vertex_amp.max(1);
+        if (d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null())
+            || (d.vertex_layout_count > 0 && !d.vertex_layouts.is_null())
+        {
+            let mut vd = VertexDescriptor::new();
+            if d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null() {
+                for a in unsafe { std::slice::from_raw_parts(d.vertex_attributes, d.vertex_attribute_count as usize) } {
+                    let fmt: VertexFormat = raw_enum(a.format, "VertexFormat")?;
+                    vd.attributes.insert(a.index, VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index));
+                }
+            }
+            if d.vertex_layout_count > 0 && !d.vertex_layouts.is_null() {
+                for l in unsafe { std::slice::from_raw_parts(d.vertex_layouts, d.vertex_layout_count as usize) } {
+                    let stride = if l.dynamic_stride { None } else { Some(l.stride as u32) };
+                    let mut ld = VertexBufferLayoutDescriptor::new(stride);
+                    ld.step_function = raw_enum::<VertexStepFunction>(l.step_function, "VertexStepFunction")?;
+                    ld.step_rate = l.step_rate;
+                    vd.layouts.insert(l.index, ld);
+                }
+            }
+            rpd.vertex_descriptor = Some(vd);
+        }
+        let pso = dev
+            .new_render_pipeline_state(&rpd, &PipelineOptions::default())
+            .map_err(|e| format!("render pipeline ex: {e:?}"))?;
+        Ok(boxed(pso))
+    })
+}
+
+#[repr(C)]
+pub struct Xm2vMeshPipelineDesc {
+    pub object_function: *mut Function,
+    pub mesh_function: *mut Function,
+    pub fragment_function: *mut Function,
+    pub color_attachments: [Xm2vColorAttachmentDesc; 8],
+    pub color_attachment_count: u32,
+    pub depth_attachment_pixel_format: u64,
+    pub stencil_attachment_pixel_format: u64,
+    pub sample_count: u64,
+    pub alpha_to_coverage: bool,
+    pub alpha_to_one: bool,
+    pub rasterization_enabled: bool,
+    pub support_indirect_command_buffers: bool,
+    pub payload_memory_length: u32,
+    pub max_total_threads_per_object_threadgroup: u32,
+    pub max_total_threads_per_mesh_threadgroup: u32,
+    pub max_total_threadgroups_per_mesh_grid: u32,
+    pub object_tg_multiple_of_width: bool,
+    pub mesh_tg_multiple_of_width: bool,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_mesh_pipeline_new(
+    dev: *mut Device,
+    desc: *const Xm2vMeshPipelineDesc,
+) -> *mut RenderPipelineState {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let d = get(desc)?;
+        let mfn = get(d.mesh_function)?;
+        let mut mpd = MeshPipelineDescriptor::new(StageSource::Function(mfn.function_descriptor()));
+        if !d.object_function.is_null() {
+            mpd.object = Some(StageSource::Function(get(d.object_function)?.function_descriptor()));
+        }
+        if !d.fragment_function.is_null() {
+            mpd.fragment = Some(StageSource::Function(get(d.fragment_function)?.function_descriptor()));
+        }
+        let count = (d.color_attachment_count as usize).min(8);
+        for i in 0..count {
+            mpd.color_attachments[i] = fill_color_attachment(&d.color_attachments[i])?;
+        }
+        if d.depth_attachment_pixel_format != 0 {
+            mpd.depth_format = Some(raw_enum(d.depth_attachment_pixel_format, "DepthFormat")?);
+        }
+        if d.stencil_attachment_pixel_format != 0 {
+            mpd.stencil_format = Some(raw_enum(d.stencil_attachment_pixel_format, "StencilFormat")?);
+        }
+        if d.sample_count > 1 { mpd.raster_sample_count = d.sample_count as u32; }
+        mpd.alpha_to_coverage = d.alpha_to_coverage;
+        mpd.alpha_to_one = d.alpha_to_one;
+        mpd.rasterization_enabled = d.rasterization_enabled;
+        mpd.support_indirect_command_buffers = d.support_indirect_command_buffers;
+        if d.payload_memory_length > 0 { mpd.payload_memory_length = Some(d.payload_memory_length); }
+        if d.max_total_threads_per_object_threadgroup > 0 {
+            mpd.max_total_threads_per_object_threadgroup = Some(d.max_total_threads_per_object_threadgroup);
+        }
+        if d.max_total_threads_per_mesh_threadgroup > 0 {
+            mpd.max_total_threads_per_mesh_threadgroup = Some(d.max_total_threads_per_mesh_threadgroup);
+        }
+        if d.max_total_threadgroups_per_mesh_grid > 0 {
+            mpd.max_total_threadgroups_per_mesh_grid = Some(d.max_total_threadgroups_per_mesh_grid);
+        }
+        mpd.object_threadgroup_size_is_multiple_of_thread_execution_width = d.object_tg_multiple_of_width;
+        mpd.mesh_threadgroup_size_is_multiple_of_thread_execution_width = d.mesh_tg_multiple_of_width;
+        let pso = dev
+            .new_mesh_render_pipeline_state(&mpd, &PipelineOptions::default())
+            .map_err(|e| format!("mesh pipeline: {e:?}"))?;
+        Ok(boxed(pso))
+    })
+}
+
+#[repr(C)]
+pub struct Xm2vTilePipelineDesc {
+    pub tile_function: *mut Function,
+    pub color_formats: [u64; 8],
+    pub color_attachment_count: u32,
+    pub sample_count: u64,
+    pub threadgroup_size_matches_tile_size: bool,
+    pub max_total_threads_per_threadgroup: u32,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_new(
+    dev: *mut Device,
+    desc: *const Xm2vTilePipelineDesc,
+) -> *mut RenderPipelineState {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let d = get(desc)?;
+        let tfn = get(d.tile_function)?;
+        let mut tpd = TileRenderPipelineDescriptor::new(StageSource::Function(tfn.function_descriptor()));
+        let count = (d.color_attachment_count as usize).min(8);
+        for i in 0..count {
+            if d.color_formats[i] != 0 {
+                tpd.color_attachment_formats[i] = Some(raw_enum(d.color_formats[i], "PixelFormat")?);
+            }
+        }
+        if d.sample_count > 1 { tpd.raster_sample_count = d.sample_count as u32; }
+        tpd.threadgroup_size_matches_tile_size = d.threadgroup_size_matches_tile_size;
+        if d.max_total_threads_per_threadgroup > 0 {
+            tpd.max_total_threads_per_threadgroup = Some(d.max_total_threads_per_threadgroup);
+        }
+        let pso = dev
+            .new_tile_render_pipeline_state(&tpd, &PipelineOptions::default())
+            .map_err(|e| format!("tile pipeline: {e:?}"))?;
+        Ok(boxed(pso))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_new_ex(
+    cb: *mut CommandBuffer,
+    desc: *const Xm2vRenderPassDesc,
+    tile_width: u64,
+    tile_height: u64,
+    imageblock_sample_length: u64,
+    threadgroup_memory_length: u64,
+) -> *mut RenderCommandEncoder {
+    guard(std::ptr::null_mut(), || {
+        let cb = get(cb)?;
+        let d = get(desc)?;
+        let mut rpd = RenderPassDescriptor::new();
+        macro_rules! attachment {
+            ($att:expr, $a:expr) => {{
+                let a: &Xm2vRenderPassAttachment = $a;
+                $att.texture = Some(get(a.texture)?.clone());
+                $att.level = a.level;
+                $att.slice = a.slice;
+                $att.depth_plane = a.depth_plane;
+                if !a.resolve_texture.is_null() {
+                    $att.resolve_texture = Some(get(a.resolve_texture)?.clone());
+                    $att.resolve_level = a.resolve_level;
+                    $att.resolve_slice = a.resolve_slice;
+                    $att.resolve_depth_plane = a.resolve_depth_plane;
+                }
+                $att.load_action = raw_load(a.load_action)?;
+                $att.store_action = raw_store(a.store_action)?;
+                $att.store_action_options = StoreActionOptions::from_raw(a.store_action_options)
+                    .map_err(|e| format!("store_action_options: {e:?}"))?;
+            }};
+        }
+        let count = (d.color_attachment_count as usize).min(8);
+        for i in 0..count {
+            let ca = &d.color_attachments[i];
+            if !ca.at.texture.is_null() {
+                let att = &mut rpd.color_attachments[i];
+                attachment!(att, &ca.at);
+                att.clear_color = ClearColor::new(ca.clear_r, ca.clear_g, ca.clear_b, ca.clear_a);
+            }
+        }
+        if !d.depth.texture.is_null() {
+            attachment!(rpd.depth_attachment, &d.depth);
+            rpd.depth_attachment.clear_depth = d.clear_depth;
+            rpd.depth_attachment.depth_resolve_filter =
+                MultisampleDepthResolveFilter::from_raw(d.depth_resolve_filter)
+                    .map_err(|e| format!("depth_resolve_filter: {e:?}"))?;
+        }
+        if !d.stencil.texture.is_null() {
+            attachment!(rpd.stencil_attachment, &d.stencil);
+            rpd.stencil_attachment.clear_stencil = d.clear_stencil;
+            rpd.stencil_attachment.stencil_resolve_filter =
+                MultisampleStencilResolveFilter::from_raw(d.stencil_resolve_filter)
+                    .map_err(|e| format!("stencil_resolve_filter: {e:?}"))?;
+        }
+        if !d.visibility_result_buffer.is_null() {
+            rpd.visibility_result_buffer = Some(get(d.visibility_result_buffer)?.clone());
+        }
+        rpd.render_target_array_length = d.render_target_array_length;
+        rpd.render_target_width = d.render_target_width;
+        rpd.render_target_height = d.render_target_height;
+        rpd.default_raster_sample_count = d.default_raster_sample_count;
+        rpd.tile_width = tile_width;
+        rpd.tile_height = tile_height;
+        rpd.imageblock_sample_length = imageblock_sample_length;
+        rpd.threadgroup_memory_length = threadgroup_memory_length;
+        let enc = cb
+            .render_command_encoder(&rpd)
+            .map_err(|e| format!("render_command_encoder_ex: {e:?}"))?;
+        Ok(boxed(enc))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_vertex_buffer_with_stride(
+    enc: *mut RenderCommandEncoder,
+    buf: *mut Buffer,
+    offset: u64,
+    stride: u64,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get_mut(enc)?
+            .set_vertex_buffer_with_stride(b, offset, stride, index)
+            .map_err(|e| format!("set_vertex_buffer_with_stride: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_object_buffer(enc: *mut RenderCommandEncoder, buf: *mut Buffer, offset: u64, index: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get_mut(enc)?.set_object_buffer(b, offset, index).map_err(|e| format!("set_object_buffer: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_object_texture(enc: *mut RenderCommandEncoder, tex: *mut Texture, index: u32) -> bool {
+    guard(false, || {
+        let t = if tex.is_null() { None } else { Some(get(tex)?) };
+        get_mut(enc)?.set_object_texture(t, index).map_err(|e| format!("set_object_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_object_sampler(enc: *mut RenderCommandEncoder, smp: *mut SamplerState, index: u32) -> bool {
+    guard(false, || {
+        let s = if smp.is_null() { None } else { Some(get(smp)?) };
+        get_mut(enc)?.set_object_sampler_state(s, index).map_err(|e| format!("set_object_sampler_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_object_tg_mem(enc: *mut RenderCommandEncoder, length: u64, index: u32) -> bool {
+    guard(false, || {
+        get_mut(enc)?.set_object_threadgroup_memory_length(length as u32, index).map_err(|e| format!("set_object_tg_mem: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_mesh_buffer(enc: *mut RenderCommandEncoder, buf: *mut Buffer, offset: u64, index: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get_mut(enc)?.set_mesh_buffer(b, offset, index).map_err(|e| format!("set_mesh_buffer: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_mesh_texture(enc: *mut RenderCommandEncoder, tex: *mut Texture, index: u32) -> bool {
+    guard(false, || {
+        let t = if tex.is_null() { None } else { Some(get(tex)?) };
+        get_mut(enc)?.set_mesh_texture(t, index).map_err(|e| format!("set_mesh_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_mesh_sampler(enc: *mut RenderCommandEncoder, smp: *mut SamplerState, index: u32) -> bool {
+    guard(false, || {
+        let s = if smp.is_null() { None } else { Some(get(smp)?) };
+        get_mut(enc)?.set_mesh_sampler_state(s, index).map_err(|e| format!("set_mesh_sampler_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_draw_mesh_threadgroups(
+    enc: *mut RenderCommandEncoder,
+    gx: u64, gy: u64, gz: u64,
+    ox: u64, oy: u64, oz: u64,
+    mx: u64, my: u64, mz: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .draw_mesh_threadgroups(Size::new(gx, gy, gz), Size::new(ox, oy, oz), Size::new(mx, my, mz))
+            .map_err(|e| format!("draw_mesh_threadgroups: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_draw_mesh_threads(
+    enc: *mut RenderCommandEncoder,
+    tx: u64, ty: u64, tz: u64,
+    ox: u64, oy: u64, oz: u64,
+    mx: u64, my: u64, mz: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .draw_mesh_threads(Size::new(tx, ty, tz), Size::new(ox, oy, oz), Size::new(mx, my, mz))
+            .map_err(|e| format!("draw_mesh_threads: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_draw_mesh_threadgroups_indirect(
+    enc: *mut RenderCommandEncoder,
+    indirect: *mut Buffer,
+    offset: u64,
+    ox: u64, oy: u64, oz: u64,
+    mx: u64, my: u64, mz: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .draw_mesh_threadgroups_indirect(get(indirect)?, offset, Size::new(ox, oy, oz), Size::new(mx, my, mz))
+            .map_err(|e| format!("draw_mesh_threadgroups_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_tile_width(enc: *const RenderCommandEncoder) -> u64 {
+    guard(0, || get(enc)?.tile_width().map_err(|e| format!("tile_width: {e:?}")))
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_tile_height(enc: *const RenderCommandEncoder) -> u64 {
+    guard(0, || get(enc)?.tile_height().map_err(|e| format!("tile_height: {e:?}")))
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_buffer(enc: *mut RenderCommandEncoder, buf: *mut Buffer, offset: u64, index: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get_mut(enc)?.set_tile_buffer(b, offset, index).map_err(|e| format!("set_tile_buffer: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_texture(enc: *mut RenderCommandEncoder, tex: *mut Texture, index: u32) -> bool {
+    guard(false, || {
+        let t = if tex.is_null() { None } else { Some(get(tex)?) };
+        get_mut(enc)?.set_tile_texture(t, index).map_err(|e| format!("set_tile_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_sampler(enc: *mut RenderCommandEncoder, smp: *mut SamplerState, index: u32) -> bool {
+    guard(false, || {
+        let s = if smp.is_null() { None } else { Some(get(smp)?) };
+        get_mut(enc)?.set_tile_sampler_state(s, index).map_err(|e| format!("set_tile_sampler_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_tg_mem(enc: *mut RenderCommandEncoder, length: u64, offset: u64, index: u32) -> bool {
+    guard(false, || {
+        get_mut(enc)?.set_threadgroup_memory_length(length, offset, index).map_err(|e| format!("set_tile_tg_mem: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_dispatch_threads_per_tile(enc: *mut RenderCommandEncoder, w: u64, h: u64, d: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.dispatch_threads_per_tile(Size::new(w, h, d)).map_err(|e| format!("dispatch_threads_per_tile: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[repr(C)]
+pub struct Xm2vVertexAmpMapping {
+    pub viewport_array_index_offset: u32,
+    pub render_target_array_index_offset: u32,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_vertex_amplification_count(
+    enc: *mut RenderCommandEncoder,
+    count: u64,
+    mappings: *const Xm2vVertexAmpMapping,
+    mapping_count: u32,
+) -> bool {
+    guard(false, || {
+        let vm: Option<Vec<VertexAmplificationViewMapping>> = if !mappings.is_null() && mapping_count > 0 {
+            let s = unsafe { std::slice::from_raw_parts(mappings, mapping_count as usize) };
+            Some(s.iter().map(|m| VertexAmplificationViewMapping {
+                viewport_array_index_offset: m.viewport_array_index_offset,
+                render_target_array_index_offset: m.render_target_array_index_offset,
+            }).collect())
+        } else {
+            None
+        };
+        get_mut(enc)?
+            .set_vertex_amplification_count(count, vm.as_deref())
+            .map_err(|e| format!("set_vertex_amplification_count: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_dispatch_threads_indirect(
+    enc: *mut ComputeCommandEncoder,
+    indirect: *mut Buffer,
+    offset: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .dispatch_threads_indirect(get(indirect)?, offset)
+            .map_err(|e| format!("dispatch_threads_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/* ======================== Indirect Command Buffers ======================== */
+
+#[repr(C)]
+pub struct Xm2vIcbDesc {
+    pub command_types: u64,
+    pub inherit_pipeline_state: bool,
+    pub inherit_buffers: bool,
+    pub max_vertex_buffer_bind_count: u32,
+    pub max_fragment_buffer_bind_count: u32,
+    pub max_object_buffer_bind_count: u32,
+    pub max_mesh_buffer_bind_count: u32,
+    pub max_kernel_buffer_bind_count: u32,
+    pub max_kernel_threadgroup_memory_bind_count: u32,
+    pub max_object_threadgroup_memory_bind_count: u32,
+    pub support_dynamic_attribute_stride: bool,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_icb_new(
+    dev: *mut Device,
+    desc: *const Xm2vIcbDesc,
+    max_count: u64,
+    options: u64,
+) -> *mut IndirectCommandBuffer {
+    guard(std::ptr::null_mut(), || {
+        let d = get(desc)?;
+        let mut id = IndirectCommandBufferDescriptor::new();
+        id.command_types = raw_enum::<IndirectCommandType>(d.command_types, "IndirectCommandType")?;
+        id.inherit_pipeline_state = d.inherit_pipeline_state;
+        id.inherit_buffers = d.inherit_buffers;
+        id.max_vertex_buffer_bind_count = d.max_vertex_buffer_bind_count;
+        id.max_fragment_buffer_bind_count = d.max_fragment_buffer_bind_count;
+        id.max_object_buffer_bind_count = d.max_object_buffer_bind_count;
+        id.max_mesh_buffer_bind_count = d.max_mesh_buffer_bind_count;
+        id.max_kernel_buffer_bind_count = d.max_kernel_buffer_bind_count;
+        id.max_kernel_threadgroup_memory_bind_count = d.max_kernel_threadgroup_memory_bind_count;
+        id.max_object_threadgroup_memory_bind_count = d.max_object_threadgroup_memory_bind_count;
+        id.support_dynamic_attribute_stride = d.support_dynamic_attribute_stride;
+        let opts = ResourceOptions::from_raw(options).map_err(|e| format!("icb options: {e:?}"))?;
+        let icb = get(dev)?
+            .new_indirect_command_buffer(&id, max_count, opts)
+            .map_err(|e| format!("new_indirect_command_buffer: {e:?}"))?;
+        Ok(boxed(icb))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_icb_release(icb: *mut IndirectCommandBuffer) { release(icb); }
+#[no_mangle]
+pub extern "C" fn xm2v_icb_size(icb: *const IndirectCommandBuffer) -> u64 { guard(0, || Ok(get(icb)?.size())) }
+#[no_mangle]
+pub extern "C" fn xm2v_icb_gpu_resource_id(icb: *const IndirectCommandBuffer) -> u64 {
+    guard(0, || Ok(get(icb)?.gpu_resource_id().0))
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_reset_range(icb: *const IndirectCommandBuffer, start: u64, len: u64) -> bool {
+    guard(false, || {
+        get(icb)?.reset_with_range(start..start + len).map_err(|e| format!("icb reset: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_set_pipeline(icb: *const IndirectCommandBuffer, idx: u64, pso: *mut ComputePipelineState) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_compute_pipeline_state(get(pso)?).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_set_buffer(icb: *const IndirectCommandBuffer, idx: u64, buf: *mut Buffer, offset: u64, slot: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_kernel_buffer(b, offset, slot).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_dispatch_threadgroups(
+    icb: *const IndirectCommandBuffer, idx: u64,
+    gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64,
+) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .concurrent_dispatch_threadgroups(Size::new(gx, gy, gz), Size::new(tx, ty, tz)).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_dispatch_threads(
+    icb: *const IndirectCommandBuffer, idx: u64,
+    tx: u64, ty: u64, tz: u64, lx: u64, ly: u64, lz: u64,
+) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .concurrent_dispatch_threads(Size::new(tx, ty, tz), Size::new(lx, ly, lz)).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_set_tg_mem(icb: *const IndirectCommandBuffer, idx: u64, len: u32, slot: u32) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_threadgroup_memory_length(len, slot).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_set_barrier(icb: *const IndirectCommandBuffer, idx: u64) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?.set_barrier().map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_clear_barrier(icb: *const IndirectCommandBuffer, idx: u64) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?.clear_barrier().map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_compute_reset(icb: *const IndirectCommandBuffer, idx: u64) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_compute_command_at(idx).map_err(|e| format!("{e:?}"))?.reset().map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_set_pipeline(icb: *const IndirectCommandBuffer, idx: u64, pso: *mut RenderPipelineState) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_render_pipeline_state(get(pso)?).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_set_vertex_buffer(icb: *const IndirectCommandBuffer, idx: u64, buf: *mut Buffer, offset: u64, slot: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_vertex_buffer(b, offset, slot).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_set_vertex_buffer_stride(icb: *const IndirectCommandBuffer, idx: u64, buf: *mut Buffer, offset: u64, stride: u64, slot: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_vertex_buffer_with_stride(b, offset, stride, slot).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_set_fragment_buffer(icb: *const IndirectCommandBuffer, idx: u64, buf: *mut Buffer, offset: u64, slot: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_fragment_buffer(b, offset, slot).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_set_object_buffer(icb: *const IndirectCommandBuffer, idx: u64, buf: *mut Buffer, offset: u64, slot: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_object_buffer(b, offset, slot).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_set_mesh_buffer(icb: *const IndirectCommandBuffer, idx: u64, buf: *mut Buffer, offset: u64, slot: u32) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() { None } else { Some(get(buf)?) };
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .set_mesh_buffer(b, offset, slot).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_draw_primitives(
+    icb: *const IndirectCommandBuffer, idx: u64,
+    prim: u64, vstart: u64, vcount: u64, icount: u64, base_inst: u64,
+) -> bool {
+    guard(false, || {
+        let p: PrimitiveType = raw_enum(prim, "PrimitiveType")?;
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .draw_primitives(p, vstart, vcount, icount, base_inst).map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_draw_indexed_primitives(
+    icb: *const IndirectCommandBuffer, idx: u64,
+    prim: u64, index_count: u64, index_type: u64, ibuf: *mut Buffer, ioff: u64,
+    inst_cnt: u64, base_vtx: i64, base_inst: u64,
+) -> bool {
+    guard(false, || {
+        let p: PrimitiveType = raw_enum(prim, "PrimitiveType")?;
+        let it: IndexType = raw_enum(index_type, "IndexType")?;
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .draw_indexed_primitives(p, index_count, it, get(ibuf)?, ioff, inst_cnt, base_vtx, base_inst)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_draw_mesh_threadgroups(
+    icb: *const IndirectCommandBuffer, idx: u64,
+    gx: u64, gy: u64, gz: u64, ox: u64, oy: u64, oz: u64, mx: u64, my: u64, mz: u64,
+) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .draw_mesh_threadgroups(Size::new(gx, gy, gz), Size::new(ox, oy, oz), Size::new(mx, my, mz))
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_draw_mesh_threads(
+    icb: *const IndirectCommandBuffer, idx: u64,
+    tx: u64, ty: u64, tz: u64, ox: u64, oy: u64, oz: u64, mx: u64, my: u64, mz: u64,
+) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?
+            .draw_mesh_threads(Size::new(tx, ty, tz), Size::new(ox, oy, oz), Size::new(mx, my, mz))
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_icb_render_reset(icb: *const IndirectCommandBuffer, idx: u64) -> bool {
+    guard(false, || {
+        get(icb)?.indirect_render_command_at(idx).map_err(|e| format!("{e:?}"))?.reset().map_err(|e| format!("{e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_execute_icb(enc: *mut ComputeCommandEncoder, icb: *mut IndirectCommandBuffer, start: u64, len: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.execute_commands_in_buffer(get(icb)?, start..start + len).map_err(|e| format!("compute execute_icb: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_execute_icb_indirect(enc: *mut ComputeCommandEncoder, icb: *mut IndirectCommandBuffer, range_buf: *mut Buffer, offset: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.execute_commands_in_buffer_indirect(get(icb)?, get(range_buf)?, offset).map_err(|e| format!("compute execute_icb_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_execute_icb(enc: *mut RenderCommandEncoder, icb: *mut IndirectCommandBuffer, start: u64, len: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.execute_commands_in_buffer(get(icb)?, start..start + len).map_err(|e| format!("render execute_icb: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_execute_icb_indirect(enc: *mut RenderCommandEncoder, icb: *mut IndirectCommandBuffer, range_buf: *mut Buffer, offset: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.execute_commands_in_buffer_indirect(get(icb)?, get(range_buf)?, offset).map_err(|e| format!("render execute_icb_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_reset_icb(enc: *mut BlitCommandEncoder, icb: *mut IndirectCommandBuffer, start: u64, len: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.reset_commands_in_buffer(get(icb)?, start..start + len).map_err(|e| format!("blit reset_icb: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_copy_icb(enc: *mut BlitCommandEncoder, src: *mut IndirectCommandBuffer, src_start: u64, src_len: u64, dst: *mut IndirectCommandBuffer, dst_idx: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.copy_indirect_command_buffer(get(src)?, src_start..src_start + src_len, get(dst)?, dst_idx).map_err(|e| format!("blit copy_icb: {e:?}"))?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_optimize_icb(enc: *mut BlitCommandEncoder, icb: *mut IndirectCommandBuffer, start: u64, len: u64) -> bool {
+    guard(false, || {
+        get_mut(enc)?.optimize_indirect_command_buffer(get(icb)?, start..start + len).map_err(|e| format!("blit optimize_icb: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/* ---- Phase 4: Depth Bounds, Sample Positions, Rasterization Rate Maps, Heaps & Sparse ---- */
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_supports_depth_bounds(dev: *const Device) -> bool {
+    guard(false, || Ok(get(dev)?.supports_depth_bounds()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_depth_bounds(
+    enc: *mut RenderCommandEncoder,
+    min_bound: f32,
+    max_bound: f32,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_depth_bounds(min_bound, max_bound)
+            .map_err(|e| format!("set_depth_bounds: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_are_programmable_sample_positions_supported(dev: *const Device) -> bool {
+    guard(false, || {
+        Ok(get(dev)?
+            .properties()
+            .are_programmable_sample_positions_supported()
+            .unwrap_or(false))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_supports_rate_map_layer_count(dev: *const Device, count: u64) -> bool {
+    guard(false, || {
+        Ok(get(dev)?
+            .properties()
+            .supports_rasterization_rate_map_with_layer_count(count)
+            .unwrap_or(false))
+    })
+}
+
+#[repr(C)]
+pub struct Xm2vRateMapLayerDesc {
+    pub sample_w: u64,
+    pub sample_h: u64,
+    pub horiz: *const f32,
+    pub vert: *const f32,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_new(
+    dev: *mut Device,
+    screen_w: u64,
+    screen_h: u64,
+    layers: *const Xm2vRateMapLayerDesc,
+    layer_count: u32,
+    label: *const c_char,
+) -> *mut RasterizationRateMap {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let mut desc = RateMapDescriptor::new([screen_w as u32, screen_h as u32]);
+        if !label.is_null() {
+            if let Ok(s) = unsafe { CStr::from_ptr(label) }.to_str() {
+                if !s.is_empty() {
+                    desc.label = Some(s.to_string());
+                }
+            }
+        }
+        if !layers.is_null() && layer_count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(layers, layer_count as usize) };
+            for l in slice {
+                let h = if !l.horiz.is_null() && l.sample_w > 0 {
+                    unsafe { std::slice::from_raw_parts(l.horiz, l.sample_w as usize) }.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let v = if !l.vert.is_null() && l.sample_h > 0 {
+                    unsafe { std::slice::from_raw_parts(l.vert, l.sample_h as usize) }.to_vec()
+                } else {
+                    Vec::new()
+                };
+                desc.layers.push(RateMapLayerDescriptor::new(h, v));
+            }
+        }
+        let map = dev
+            .new_rasterization_rate_map(&desc)
+            .map_err(|e| format!("new_rasterization_rate_map: {e:?}"))?;
+        Ok(boxed(map))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_release(rm: *mut RasterizationRateMap) {
+    release(rm);
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_screen_size(rm: *const RasterizationRateMap, w: *mut u64, h: *mut u64, d: *mut u64) {
+    let _ = guard((), || {
+        let s = get(rm)?.screen_size();
+        if !w.is_null() { unsafe { *w = s.width; } }
+        if !h.is_null() { unsafe { *h = s.height; } }
+        if !d.is_null() { unsafe { *d = s.depth; } }
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_physical_granularity(rm: *const RasterizationRateMap, w: *mut u64, h: *mut u64, d: *mut u64) {
+    let _ = guard((), || {
+        let s = get(rm)?.physical_granularity();
+        if !w.is_null() { unsafe { *w = s.width; } }
+        if !h.is_null() { unsafe { *h = s.height; } }
+        if !d.is_null() { unsafe { *d = s.depth; } }
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_layer_count(rm: *const RasterizationRateMap) -> u64 {
+    guard(0, || Ok(get(rm)?.layer_count()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_param_size_align(rm: *const RasterizationRateMap, sz: *mut u64, al: *mut u64) {
+    let _ = guard((), || {
+        let sa = get(rm)?.parameter_buffer_size_and_align();
+        if !sz.is_null() { unsafe { *sz = sa.size; } }
+        if !al.is_null() { unsafe { *al = sa.align; } }
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_physical_size_for_layer(rm: *const RasterizationRateMap, layer: u64, w: *mut u64, h: *mut u64, d: *mut u64) {
+    let _ = guard((), || {
+        let s = get(rm)?.physical_size_for_layer(layer);
+        if !w.is_null() { unsafe { *w = s.width; } }
+        if !h.is_null() { unsafe { *h = s.height; } }
+        if !d.is_null() { unsafe { *d = s.depth; } }
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_map_screen_to_physical(
+    rm: *const RasterizationRateMap,
+    x: f32,
+    y: f32,
+    layer: u64,
+    out_x: *mut f32,
+    out_y: *mut f32,
+) -> bool {
+    guard(false, || {
+        let c = get(rm)?
+            .map_screen_to_physical_coordinates(Coordinate2D { x, y }, layer)
+            .map_err(|e| format!("map_screen_to_physical: {e:?}"))?;
+        if !out_x.is_null() { unsafe { *out_x = c.x; } }
+        if !out_y.is_null() { unsafe { *out_y = c.y; } }
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_map_physical_to_screen(
+    rm: *const RasterizationRateMap,
+    x: f32,
+    y: f32,
+    layer: u64,
+    out_x: *mut f32,
+    out_y: *mut f32,
+) -> bool {
+    guard(false, || {
+        let c = get(rm)?
+            .map_physical_to_screen_coordinates(Coordinate2D { x, y }, layer)
+            .map_err(|e| format!("map_physical_to_screen: {e:?}"))?;
+        if !out_x.is_null() { unsafe { *out_x = c.x; } }
+        if !out_y.is_null() { unsafe { *out_y = c.y; } }
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_rate_map_copy_param_data(
+    rm: *const RasterizationRateMap,
+    buf: *mut Buffer,
+    offset: u64,
+) -> bool {
+    guard(false, || {
+        get(rm)?
+            .copy_parameter_data_to_buffer(get(buf)?, offset)
+            .map_err(|e| format!("copy_parameter_data_to_buffer: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_new_v2(
+    cb: *mut CommandBuffer,
+    desc: *const Xm2vRenderPassDesc,
+    tile_width: u64,
+    tile_height: u64,
+    imageblock_sample_length: u64,
+    threadgroup_memory_length: u64,
+    sample_positions_xy: *const f32,
+    sample_position_count: u32,
+    rate_map: *const RasterizationRateMap,
+) -> *mut RenderCommandEncoder {
+    guard(std::ptr::null_mut(), || {
+        let cb = get(cb)?;
+        let d = get(desc)?;
+        let mut rpd = RenderPassDescriptor::new();
+        macro_rules! attachment {
+            ($att:expr, $a:expr) => {{
+                let a: &Xm2vRenderPassAttachment = $a;
+                $att.texture = Some(get(a.texture)?.clone());
+                $att.level = a.level;
+                $att.slice = a.slice;
+                $att.depth_plane = a.depth_plane;
+                if !a.resolve_texture.is_null() {
+                    $att.resolve_texture = Some(get(a.resolve_texture)?.clone());
+                    $att.resolve_level = a.resolve_level;
+                    $att.resolve_slice = a.resolve_slice;
+                    $att.resolve_depth_plane = a.resolve_depth_plane;
+                }
+                $att.load_action = raw_load(a.load_action)?;
+                $att.store_action = raw_store(a.store_action)?;
+                $att.store_action_options = StoreActionOptions::from_raw(a.store_action_options)
+                    .map_err(|e| format!("store_action_options: {e:?}"))?;
+            }};
+        }
+        let n = (d.color_attachment_count as usize).min(8);
+        for i in 0..n {
+            if !d.color_attachments[i].at.texture.is_null() {
+                attachment!(rpd.color_attachments[i], &d.color_attachments[i].at);
+                let ca = &d.color_attachments[i];
+                rpd.color_attachments[i].clear_color = ClearColor::new(ca.clear_r, ca.clear_g, ca.clear_b, ca.clear_a);
+            }
+        }
+        if !d.depth.texture.is_null() {
+            attachment!(rpd.depth_attachment, &d.depth);
+            rpd.depth_attachment.clear_depth = d.clear_depth;
+            rpd.depth_attachment.depth_resolve_filter =
+                MultisampleDepthResolveFilter::from_raw(d.depth_resolve_filter)
+                    .map_err(|e| format!("depth_resolve_filter: {e:?}"))?;
+        }
+        if !d.stencil.texture.is_null() {
+            attachment!(rpd.stencil_attachment, &d.stencil);
+            rpd.stencil_attachment.clear_stencil = d.clear_stencil;
+            rpd.stencil_attachment.stencil_resolve_filter =
+                MultisampleStencilResolveFilter::from_raw(d.stencil_resolve_filter)
+                    .map_err(|e| format!("stencil_resolve_filter: {e:?}"))?;
+        }
+        if !d.visibility_result_buffer.is_null() {
+            rpd.visibility_result_buffer = Some(get(d.visibility_result_buffer)?.clone());
+        }
+        rpd.render_target_array_length = d.render_target_array_length;
+        rpd.render_target_width = d.render_target_width;
+        rpd.render_target_height = d.render_target_height;
+        rpd.default_raster_sample_count = d.default_raster_sample_count;
+        rpd.tile_width = tile_width;
+        rpd.tile_height = tile_height;
+        rpd.imageblock_sample_length = imageblock_sample_length;
+        rpd.threadgroup_memory_length = threadgroup_memory_length;
+        if !sample_positions_xy.is_null() && sample_position_count > 0 {
+            let raw = unsafe { std::slice::from_raw_parts(sample_positions_xy, (sample_position_count as usize) * 2) };
+            for i in 0..(sample_position_count as usize) {
+                rpd.sample_positions.push(SamplePosition { x: raw[i * 2], y: raw[i * 2 + 1] });
+            }
+        }
+        if !rate_map.is_null() {
+            rpd.rasterization_rate_map = Some(get(rate_map)?.clone());
+        }
+        let enc = cb
+            .render_command_encoder(&rpd)
+            .map_err(|e| format!("render_command_encoder_v2: {e:?}"))?;
+        Ok(boxed(enc))
+    })
+}
+
+/* ---- Heaps & Sparse ---- */
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_sparse_tile_size(
+    dev: *const Device,
+    tex_type: u64,
+    pixel_format: u64,
+    sample_count: u64,
+    page_size: u64,
+    out_w: *mut u64,
+    out_h: *mut u64,
+    out_d: *mut u64,
+) -> bool {
+    guard(false, || {
+        let dev = get(dev)?;
+        let tt: TextureType = raw_enum(tex_type, "TextureType")?;
+        let pf: PixelFormat = raw_enum(pixel_format, "PixelFormat")?;
+        let s = if page_size == 0 {
+            dev.sparse_tile_size(tt, pf, sample_count)
+        } else {
+            let page = SparsePageSize::from_raw(page_size).map_err(|e| format!("sparse_page_size: {e:?}"))?;
+            dev.sparse_tile_size_for_page(tt, pf, sample_count, page)
+        };
+        if !out_w.is_null() { unsafe { *out_w = s.width; } }
+        if !out_h.is_null() { unsafe { *out_h = s.height; } }
+        if !out_d.is_null() { unsafe { *out_d = s.depth; } }
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_sparse_tile_size_in_bytes(dev: *const Device, page_size: u64) -> u64 {
+    guard(0, || {
+        let dev = get(dev)?;
+        if page_size == 0 {
+            Ok(dev.sparse_tile_size_in_bytes())
+        } else {
+            let page = SparsePageSize::from_raw(page_size).map_err(|e| format!("sparse_page_size: {e:?}"))?;
+            Ok(dev.sparse_tile_size_in_bytes_for_page(page))
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_new(
+    dev: *mut Device,
+    size: u64,
+    heap_type: u64,
+    resource_options: u64,
+    sparse_page_size: u64,
+) -> *mut Heap {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let ht = HeapType::from_raw(heap_type).map_err(|e| format!("heap_type: {e:?}"))?;
+        let opts = ResourceOptions::from_raw(resource_options)
+            .map_err(|e| format!("heap resource_options: {e:?}"))?;
+        let mut hd = HeapDescriptor::new(ht, size, opts);
+        if sparse_page_size != 0 {
+            let page = SparsePageSize::from_raw(sparse_page_size)
+                .map_err(|e| format!("sparse_page_size: {e:?}"))?;
+            hd = hd.with_sparse_page_size(page);
+        }
+        let h = dev.new_heap(&hd).map_err(|e| format!("new_heap: {e:?}"))?;
+        Ok(boxed(h))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_release(h: *mut Heap) { release(h); }
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_size(h: *const Heap) -> u64 { guard(0, || Ok(get(h)?.size())) }
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_used_size(h: *const Heap) -> u64 { guard(0, || Ok(get(h)?.used_size())) }
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_current_allocated_size(h: *const Heap) -> u64 {
+    guard(0, || Ok(get(h)?.current_allocated_size()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_max_available_size(h: *const Heap, align: u64) -> u64 {
+    guard(0, || get(h)?.max_available_size(align).map_err(|e| format!("max_available_size: {e:?}")))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_new_buffer(h: *mut Heap, len: u64, opts: u64) -> *mut Buffer {
+    guard(std::ptr::null_mut(), || {
+        let ro = ResourceOptions::from_raw(opts).map_err(|e| format!("opts: {e:?}"))?;
+        let b = get(h)?.new_buffer(len, ro).map_err(|e| format!("heap new_buffer: {e:?}"))?;
+        Ok(boxed(b))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_new_buffer_at_offset(h: *mut Heap, len: u64, opts: u64, offset: u64) -> *mut Buffer {
+    guard(std::ptr::null_mut(), || {
+        let ro = ResourceOptions::from_raw(opts).map_err(|e| format!("opts: {e:?}"))?;
+        let b = get(h)?.new_buffer_at_offset(len, ro, offset).map_err(|e| format!("heap new_buffer_at_offset: {e:?}"))?;
+        Ok(boxed(b))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_new_texture(h: *mut Heap, desc: *const Xm2vTextureDesc) -> *mut Texture {
+    guard(std::ptr::null_mut(), || {
+        let td = build_texture_descriptor(get(desc)?)?;
+        let t = get(h)?.new_texture(&td).map_err(|e| format!("heap new_texture: {e:?}"))?;
+        Ok(boxed(t))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_heap_new_texture_at_offset(h: *mut Heap, desc: *const Xm2vTextureDesc, offset: u64) -> *mut Texture {
+    guard(std::ptr::null_mut(), || {
+        let td = build_texture_descriptor(get(desc)?)?;
+        let t = get(h)?.new_texture_at_offset(&td, offset).map_err(|e| format!("heap new_texture_at_offset: {e:?}"))?;
+        Ok(boxed(t))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_is_sparse(t: *const Texture) -> bool {
+    guard(false, || Ok(get(t)?.is_sparse()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_first_mipmap_in_tail(t: *const Texture) -> u64 {
+    guard(0, || Ok(get(t)?.first_mipmap_in_tail().unwrap_or(0)))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_tail_size_in_bytes(t: *const Texture) -> u64 {
+    guard(0, || Ok(get(t)?.tail_size_in_bytes().unwrap_or(0)))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_new(cb: *mut CommandBuffer) -> *mut ResourceStateCommandEncoder {
+    guard(std::ptr::null_mut(), || {
+        let enc = get(cb)?
+            .resource_state_command_encoder()
+            .map_err(|e| format!("resource_state_command_encoder: {e:?}"))?;
+        Ok(boxed(enc))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_update_texture_mapping(
+    enc: *mut ResourceStateCommandEncoder,
+    tex: *mut Texture,
+    mode: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+    w: u64,
+    h: u64,
+    d: u64,
+    mip: u64,
+    slice: u64,
+) -> bool {
+    guard(false, || {
+        let m = match mode {
+            0 => TileMapping::Map,
+            1 => TileMapping::Unmap,
+            _ => return Err(format!("invalid sparse mapping mode {mode}")),
+        };
+        get_mut(enc)?
+            .update_texture_mapping(get(tex)?, m, Region::new_3d(x, y, z, w, h, d), mip, slice)
+            .map_err(|e| format!("update_texture_mapping: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_move_texture_mappings(
+    enc: *mut ResourceStateCommandEncoder,
+    src_tex: *mut Texture,
+    src_slice: u64,
+    src_mip: u64,
+    sx: u64,
+    sy: u64,
+    sz: u64,
+    sw: u64,
+    sh: u64,
+    sd: u64,
+    dst_tex: *mut Texture,
+    dst_slice: u64,
+    dst_mip: u64,
+    dx: u64,
+    dy: u64,
+    dz: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .move_texture_mappings(
+                get(src_tex)?,
+                src_slice,
+                src_mip,
+                Origin::new(sx, sy, sz),
+                Size::new(sw, sh, sd),
+                get(dst_tex)?,
+                dst_slice,
+                dst_mip,
+                Origin::new(dx, dy, dz),
+            )
+            .map_err(|e| format!("move_texture_mappings: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_wait_fence(enc: *mut ResourceStateCommandEncoder, fence: *mut Fence) -> bool {
+    guard(false, || {
+        get_mut(enc)?.wait_for_fence(get(fence)?).map_err(|e| format!("rs wait_fence: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_update_fence(enc: *mut ResourceStateCommandEncoder, fence: *mut Fence) -> bool {
+    guard(false, || {
+        get_mut(enc)?.update_fence(get(fence)?).map_err(|e| format!("rs update_fence: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_end(enc: *mut ResourceStateCommandEncoder) -> bool {
+    guard(false, || {
+        take_box(enc)?.end_encoding().map_err(|e| format!("rs end_encoding: {e:?}"))?;
+        Ok(true)
+    })
 }

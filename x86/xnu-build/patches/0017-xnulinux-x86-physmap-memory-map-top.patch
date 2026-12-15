@@ -1,0 +1,31 @@
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index b30000f..59b5bab 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -336,6 +336,26 @@ physmap_init(uint8_t phys_random_L3, uint64_t *new_physmap_base, uint64_t *new_p
+ 	 * XXX all enumerated device, then add more for hot-pluggable devices.
+ 	 */
+ 	highest_physaddr = kernelBootArgs->PhysicalMemorySize + 4 * GB;
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		/*
++		 * Hosted: XNU's memory is what the loader took from Linux, a block below 4 GiB for the kernel and more anywhere
++		 * in the machine's RAM (xnu86's extra_mb=), so the physmap reaches the memory map's top, which can be well
++		 * past the memory's size and 4 GiB.
++		 */
++		const uint8_t *map = (const uint8_t *)ml_static_ptovirt(kernelBootArgs->MemoryMap);
++
++		for (uint32_t o = 0; kernelBootArgs->MemoryMapDescriptorSize != 0 &&
++		    o + sizeof(EfiMemoryRange) <= kernelBootArgs->MemoryMapSize; o += kernelBootArgs->MemoryMapDescriptorSize) {
++			const EfiMemoryRange *r = (const EfiMemoryRange *)(map + o);
++			uint64_t top = r->PhysicalStart + (r->NumberOfPages << I386_PGSHIFT);
++
++			if (top > highest_physaddr) {
++				highest_physaddr = top;
++			}
++		}
++	}
++#endif
+ 
+ 	/*
+ 	 * Calculate the number of PML4 entries we'll need.  The total number of entries is

@@ -1,0 +1,22 @@
+diff --git a/osfmk/kern/k27_stall.c b/osfmk/kern/k27_stall.c
+index ca7ff25..3106228 100644
+--- a/osfmk/kern/k27_stall.c
++++ b/osfmk/kern/k27_stall.c
+@@ -66,6 +66,7 @@ k27_stall_check(__unused thread_call_param_t p0, __unused thread_call_param_t p1
+ 		if (thread->wait_event == 0 || thread == current_thread()) {
+ 			continue;
+ 		}
++#if defined(__arm64__)
+ 		vm_offset_t stack = thread->kernel_stack;
+ 		arm_kernel_saved_state_t *state = (arm_kernel_saved_state_t *)thread->machine.kstackptr;
+ 		if (stack == 0 || state == NULL) {
+@@ -91,6 +92,9 @@ k27_stall_check(__unused thread_call_param_t p0, __unused thread_call_param_t p1
+ 		for (unsigned int i = 0; i < count; i++) {
+ 			printf(" %llx", frames[i]);
+ 		}
++#else
++		printf("k27-stall: tid %llu task %p event %p:", thread_tid(thread), get_threadtask(thread), (void *)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event));
++#endif
+ 		printf("\n");
+ 	}
+ 	lck_mtx_unlock(&tasks_threads_lock);

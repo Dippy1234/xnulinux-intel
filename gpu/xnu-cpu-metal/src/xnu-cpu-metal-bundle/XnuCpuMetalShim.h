@@ -11,16 +11,33 @@
 #include <stdio.h>
 #include <string.h>
 
+@interface XcmWeakRef : NSObject
+@property (nonatomic, weak) id target;
+@end
+@implementation XcmWeakRef
+@end
+
 namespace xcm_iogpu {
 
-inline io_service_t gAcceleratorPort;
-inline id gAcceleratorService;
-inline __weak id gDeviceWrapper;
+static char kAccelPortKey, kAccelServiceKey, kDeviceWrapperKey;
 
-static void setAcceleratorService(id, SEL, id service) { gAcceleratorService = service; }
-static io_service_t acceleratorPort(id, SEL) { return gAcceleratorPort; }
-static void setDeviceWrapper(id, SEL, id wrapper) { gDeviceWrapper = wrapper; }
-static id deviceWrapper(id self, SEL) { id w = gDeviceWrapper; return w ? w : self; }
+static void setAcceleratorService(id self, SEL, id service) {
+    objc_setAssociatedObject(self, &kAccelServiceKey, service, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static io_service_t acceleratorPort(id self, SEL) {
+    NSNumber *n = objc_getAssociatedObject(self, &kAccelPortKey);
+    return n ? (io_service_t)n.unsignedIntValue : IO_OBJECT_NULL;
+}
+static void setDeviceWrapper(id self, SEL, id wrapper) {
+    XcmWeakRef *box = nil;
+    if (wrapper) { box = [XcmWeakRef new]; box.target = wrapper; }
+    objc_setAssociatedObject(self, &kDeviceWrapperKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static id deviceWrapper(id self, SEL) {
+    XcmWeakRef *box = objc_getAssociatedObject(self, &kDeviceWrapperKey);
+    id w = box ? box.target : nil;
+    return w ? w : self;
+}
 static BOOL isBuiltIn(id, SEL) { return YES; }
 static BOOL no(id, SEL) { return NO; }
 static uint64_t zero(id, SEL) { return 0; }
@@ -135,90 +152,93 @@ static void addMethods(Class cls, const MethodSpec *methods, size_t count) {
 
 static void install(id device, io_service_t port) {
     if (port) IOObjectRetain(port);
-    gAcceleratorPort = port;
-    static const MethodSpec deviceMethods[] = {
-        {"_setAcceleratorService:", (IMP)setAcceleratorService, "v24@0:8@16", false},
-        {"acceleratorPort", (IMP)acceleratorPort, "I16@0:8", true},
-        {"_setDeviceWrapper:", (IMP)setDeviceWrapper, "v24@0:8@16", true},
-        {"_deviceWrapper", (IMP)deviceWrapper, "@16@0:8", true},
-        {"isBuiltIn", (IMP)isBuiltIn, "B16@0:8", false},
-        {"supportPriorityBand", (IMP)no, "B16@0:8", false},
-        {"supportsBackgroundAppRole", (IMP)no, "B16@0:8", false},
-        {"isSlotted", (IMP)no, "B16@0:8", false},
-        {"supportsResourceDetachBacking", (IMP)no, "B16@0:8", false},
-        {"supportsVertexAmplification", (IMP)no, "B16@0:8", false},
-        {"supportsVertexAmplificationCount:", (IMP)amplificationCount, "B24@0:8Q16", false},
-        {"maxTransferRate", (IMP)zero, "Q16@0:8", false},
-        {"location", (IMP)zero, "Q16@0:8", false},
-        {"locationNumber", (IMP)zero, "Q16@0:8", false},
-        {"peerGroupID", (IMP)zero, "Q16@0:8", false},
-        {"peerIndex", (IMP)zero, "I16@0:8", false},
-        {"peerCount", (IMP)one, "I16@0:8", false},
-        {"dedicatedMemorySize", (IMP)zero, "Q16@0:8", false},
-        {"hwResourcePoolCount", (IMP)zero, "I16@0:8", false},
-        {"cmdBufArgsSize", (IMP)commandBufferArgumentsSize, "Q16@0:8", false},
-        {"kickCleanupQueue", (IMP)nothing, "v16@0:8", false},
-        {"updateGPUSelectionProperties", (IMP)nothing, "v16@0:8", false},
-        {"updateResourcePoolPurgeability", (IMP)nothing, "v16@0:8", false},
-        {"periodicUpdateResourcePoolPurgeability", (IMP)nothing, "v16@0:8", false},
-        {"cancelPeriodicUpdateResourcePoolPurgeability", (IMP)nothing, "v16@0:8", false},
-        {"recommendedMaxWorkingSetSize", (IMP)workingSetSize, "Q16@0:8", true},
-        {"sharedMemorySize", (IMP)workingSetSize, "Q16@0:8", true},
-        {"currentAllocatedSize", (IMP)zero, "Q16@0:8", false},
-        {"gpuCoreCount", (IMP)gpuCoreCount, "Q16@0:8", false},
-        {"featureProfile", (IMP)zero, "Q16@0:8", false},
-        {"compilerPropagatesThreadPriority:", (IMP)nothingWith, "v20@0:8B16", false},
-    };
-    Class cls = object_getClass(device);
-    addMethods(cls, deviceMethods, sizeof deviceMethods / sizeof *deviceMethods);
-    class_addMethod(object_getClass(cls), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
+    objc_setAssociatedObject(device, &kAccelPortKey, @((unsigned int)port), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static const MethodSpec deviceMethods[] = {
+            {"_setAcceleratorService:", (IMP)setAcceleratorService, "v24@0:8@16", false},
+            {"acceleratorPort", (IMP)acceleratorPort, "I16@0:8", true},
+            {"_setDeviceWrapper:", (IMP)setDeviceWrapper, "v24@0:8@16", true},
+            {"_deviceWrapper", (IMP)deviceWrapper, "@16@0:8", true},
+            {"isBuiltIn", (IMP)isBuiltIn, "B16@0:8", false},
+            {"supportPriorityBand", (IMP)no, "B16@0:8", false},
+            {"supportsBackgroundAppRole", (IMP)no, "B16@0:8", false},
+            {"isSlotted", (IMP)no, "B16@0:8", false},
+            {"supportsResourceDetachBacking", (IMP)no, "B16@0:8", false},
+            {"supportsVertexAmplification", (IMP)no, "B16@0:8", false},
+            {"supportsVertexAmplificationCount:", (IMP)amplificationCount, "B24@0:8Q16", false},
+            {"maxTransferRate", (IMP)zero, "Q16@0:8", false},
+            {"location", (IMP)zero, "Q16@0:8", false},
+            {"locationNumber", (IMP)zero, "Q16@0:8", false},
+            {"peerGroupID", (IMP)zero, "Q16@0:8", false},
+            {"peerIndex", (IMP)zero, "I16@0:8", false},
+            {"peerCount", (IMP)one, "I16@0:8", false},
+            {"dedicatedMemorySize", (IMP)zero, "Q16@0:8", false},
+            {"hwResourcePoolCount", (IMP)zero, "I16@0:8", false},
+            {"cmdBufArgsSize", (IMP)commandBufferArgumentsSize, "Q16@0:8", false},
+            {"kickCleanupQueue", (IMP)nothing, "v16@0:8", false},
+            {"updateGPUSelectionProperties", (IMP)nothing, "v16@0:8", false},
+            {"updateResourcePoolPurgeability", (IMP)nothing, "v16@0:8", false},
+            {"periodicUpdateResourcePoolPurgeability", (IMP)nothing, "v16@0:8", false},
+            {"cancelPeriodicUpdateResourcePoolPurgeability", (IMP)nothing, "v16@0:8", false},
+            {"recommendedMaxWorkingSetSize", (IMP)workingSetSize, "Q16@0:8", false},
+            {"sharedMemorySize", (IMP)workingSetSize, "Q16@0:8", false},
+            {"currentAllocatedSize", (IMP)zero, "Q16@0:8", false},
+            {"gpuCoreCount", (IMP)gpuCoreCount, "Q16@0:8", false},
+            {"featureProfile", (IMP)zero, "Q16@0:8", false},
+            {"compilerPropagatesThreadPriority:", (IMP)nothingWith, "v20@0:8B16", false},
+        };
+        Class cls = object_getClass(device);
+        addMethods(cls, deviceMethods, sizeof deviceMethods / sizeof *deviceMethods);
+        class_addMethod(object_getClass(cls), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
 
-    static const MethodSpec queueMethods[] = {
-        {"getGPUPriority", (IMP)getGPUPriority, "Q16@0:8", false},
-        {"getBackgroundGPUPriority", (IMP)getBackgroundGPUPriority, "Q16@0:8", false},
-        {"setGPUPriority:", (IMP)setGPUPriority, "B24@0:8Q16", false},
-        {"setGPUPriority:offset:", (IMP)setGPUPriorityOffset, "B32@0:8Q16Q24", false},
-        {"_setGPUPriority:backgroundPriority:", (IMP)setBothGPUPriorities, "B32@0:8Q16Q24", false},
-        {"setCompletionQueue:", (IMP)nothingWith, "v24@0:8@16", false},
-        {"setSubmissionQueue:", (IMP)nothingWith, "v24@0:8@16", false},
-    };
-    if (Class q = objc_getClass("XcmQueue"))
-        addMethods(q, queueMethods, sizeof queueMethods / sizeof *queueMethods);
+        static const MethodSpec queueMethods[] = {
+            {"getGPUPriority", (IMP)getGPUPriority, "Q16@0:8", false},
+            {"getBackgroundGPUPriority", (IMP)getBackgroundGPUPriority, "Q16@0:8", false},
+            {"setGPUPriority:", (IMP)setGPUPriority, "B24@0:8Q16", false},
+            {"setGPUPriority:offset:", (IMP)setGPUPriorityOffset, "B32@0:8Q16Q24", false},
+            {"_setGPUPriority:backgroundPriority:", (IMP)setBothGPUPriorities, "B32@0:8Q16Q24", false},
+            {"setCompletionQueue:", (IMP)nothingWith, "v24@0:8@16", false},
+            {"setSubmissionQueue:", (IMP)nothingWith, "v24@0:8@16", false},
+        };
+        if (Class q = objc_getClass("XcmQueue"))
+            addMethods(q, queueMethods, sizeof queueMethods / sizeof *queueMethods);
 
-    static const MethodSpec resMethods[] = {
-        {"setResponsibleProcess:", (IMP)nothingWith, "v20@0:8i16", false},
-        {"makeAliasable", (IMP)nothing, "v16@0:8", false},
-    };
-    for (const char *name : {"XcmBuffer", "XcmTexture"})
-        if (Class r = objc_getClass(name))
-            addMethods(r, resMethods, sizeof resMethods / sizeof *resMethods);
+        static const MethodSpec resMethods[] = {
+            {"setResponsibleProcess:", (IMP)nothingWith, "v20@0:8i16", false},
+            {"makeAliasable", (IMP)nothing, "v16@0:8", false},
+        };
+        for (const char *name : {"XcmBuffer", "XcmTexture"})
+            if (Class r = objc_getClass(name))
+                addMethods(r, resMethods, sizeof resMethods / sizeof *resMethods);
 
-    static const MethodSpec cbMethods[] = {{"userDictionary", (IMP)userDictionary, "@16@0:8", true}};
-    static const MethodSpec fnMethods[] = {{"bitCodeHash", (IMP)bitCodeHash, "^v16@0:8", false}};
-    if (Class fn = objc_getClass("XcmFunction")) addMethods(fn, fnMethods, 1);
-    if (Class cb = objc_getClass("XcmCommandBuffer")) addMethods(cb, cbMethods, 1);
+        static const MethodSpec cbMethods[] = {{"userDictionary", (IMP)userDictionary, "@16@0:8", true}};
+        static const MethodSpec fnMethods[] = {{"bitCodeHash", (IMP)bitCodeHash, "^v16@0:8", false}};
+        if (Class fn = objc_getClass("XcmFunction")) addMethods(fn, fnMethods, 1);
+        if (Class cb = objc_getClass("XcmCommandBuffer")) addMethods(cb, cbMethods, 1);
 
-    static const char *const conformances[][2] = {
-        {"XcmBuffer", "MTLBuffer"}, {"XcmTexture", "MTLTexture"},
-        {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
-        {"XcmArgumentEncoder", "MTLArgumentEncoder"},
-        {"XcmComputePipeline", "MTLComputePipelineState"},
-        {"XcmRenderPipeline", "MTLRenderPipelineState"},
-        {"XcmSampler", "MTLSamplerState"}, {"XcmDepthStencil", "MTLDepthStencilState"},
-        {"XcmEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"},
-        {"XcmHeap", "MTLHeap"},
-        {"XcmQueue", "MTLCommandQueue"}, {"XcmCommandBuffer", "MTLCommandBuffer"},
-        {"XcmComputeEncoder", "MTLComputeCommandEncoder"},
-        {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
-        {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
-    };
-    for (const auto &c : conformances) {
-        Class frontend = objc_getClass(c[0]);
-        Protocol *proto = objc_getProtocol(c[1]);
-        if (frontend && proto) class_addProtocol(frontend, proto);
-    }
-    if (Class obj = objc_getClass("XcmObject"))
-        class_addMethod(object_getClass(obj), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
+        static const char *const conformances[][2] = {
+            {"XcmBuffer", "MTLBuffer"}, {"XcmTexture", "MTLTexture"},
+            {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
+            {"XcmArgumentEncoder", "MTLArgumentEncoder"},
+            {"XcmComputePipeline", "MTLComputePipelineState"},
+            {"XcmRenderPipeline", "MTLRenderPipelineState"},
+            {"XcmSampler", "MTLSamplerState"}, {"XcmDepthStencil", "MTLDepthStencilState"},
+            {"XcmEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"},
+            {"XcmHeap", "MTLHeap"},
+            {"XcmQueue", "MTLCommandQueue"}, {"XcmCommandBuffer", "MTLCommandBuffer"},
+            {"XcmComputeEncoder", "MTLComputeCommandEncoder"},
+            {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
+            {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
+        };
+        for (const auto &c : conformances) {
+            Class frontend = objc_getClass(c[0]);
+            Protocol *proto = objc_getProtocol(c[1]);
+            if (frontend && proto) class_addProtocol(frontend, proto);
+        }
+        if (Class obj = objc_getClass("XcmObject"))
+            class_addMethod(object_getClass(obj), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
+    });
 }
 
 }  // namespace xcm_iogpu

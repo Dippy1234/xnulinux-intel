@@ -720,12 +720,12 @@ static void t_fence_wait(void)
 	f = fence_on(c, 0);
 	double over = 1e9;
 	for (unsigned i = 0; i < sizeof(ns) / sizeof(ns[0]); i++) {
-		double t0 = now_ms(), want = ns[i] / 1e6 > 50 ? 50 : ns[i] / 1e6;	/* no host call is to take more than 50 ms */
+		double t0 = now_ms(), want = ns[i] / 1e6 > 2 ? 2 : ns[i] / 1e6;	/* no host call is to take more than 2 ms */
 		int r = fence_wait(c, f, ns[i]);
 		double took = now_ms() - t0;
 		EQ(r, -XNUDRM_ETIME);
 		if (took < want || took > want + 2000) fail(__LINE__, "a wait of %llu ns for a pending fence took %.1f ms, not %.0f", (unsigned long long)ns[i], took, want);
-		if (want >= 49 && took - want < over) over = took - want;
+		if (want >= 2 && took - want < over) over = took - want;
 	}
 	/* (the best of them: a busy machine may hold any one up) */
 	if (over > 12) fail(__LINE__, "the waits of 49 ms and more for a pending fence each took at least %.1f ms longer than that", over);

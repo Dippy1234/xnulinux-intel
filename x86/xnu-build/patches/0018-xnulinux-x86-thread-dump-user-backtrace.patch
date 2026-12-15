@@ -1,0 +1,74 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index 0929138..1e51d70 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -446,8 +446,8 @@ linux64_disk_sync(void)
+ 
+ /*
+  * A debugging aid while XNU is brought up hosted: boot-arg xnulinux_threads=N prints every thread's state, wait
+- * event, process (pid and name) and kernel backtrace (saved frame pointers) N seconds into the boot, for a boot that
+- * waits forever.
++ * event, process (pid and name), kernel backtrace (saved frame pointers) and, for a user thread, user backtrace N seconds
++ * into the boot, for a boot that waits forever.
+  */
+ #include <kern/processor.h>
+ #include <kern/thread_call.h>
+@@ -455,6 +455,43 @@ linux64_disk_sync(void)
+ #include <kern/task.h>
+ 
+ extern char *proc_name_address(void *p);
++#include <vm/vm_map_xnu.h>
++
++/*
++ * A user thread's own backtrace: its saved user rip, then return addresses along the saved frame pointers (read from
++ * its task's map), for xnulinux_threads: what a process waits for in user space (with -disable_aslr unslid, for
++ * x86/tools/dsc_sym.py and the programs' own symbols).
++ */
++static unsigned int
++xnulinux_user_bt(thread_t thread, task_t task, uint64_t *bt, unsigned int max)
++{
++	x86_saved_state64_t *ss;
++	unsigned int n = 0;
++	uint64_t fp;
++
++	if (task == kernel_task || thread->machine.iss == NULL || !thread_is_64bit_addr(thread)) {
++		return 0;
++	}
++	ss = USER_REGS64(thread);
++	bt[n++] = ss->isf.rip;
++	fp = ss->rbp;
++	while (n < max && fp != 0 && (fp & 7) == 0 && fp < VM_MAX_USER_PAGE_ADDRESS) {
++		uint64_t frame[2];
++
++		if (vm_map_read_user(get_task_map(task), (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++			break;
++		}
++		if (frame[1] == 0) {
++			break;
++		}
++		bt[n++] = frame[1];
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	return n;
++}
+ 
+ static thread_call_t xnulinux_threads_call;
+ 
+@@ -493,6 +530,14 @@ xnulinux_dump_threads(__unused thread_call_param_t p0, __unused thread_call_para
+ 			kprintf("xnulinux:   bt %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n", bt[0], bt[1], bt[2], bt[3],
+ 			    bt[4], bt[5], bt[6], bt[7], bt[8], bt[9]);
+ 		}
++		if (task != NULL && task != kernel_task) {
++			uint64_t ubt[12] = {};
++
++			if (xnulinux_user_bt(thread, task, ubt, 12) > 0) {
++				kprintf("xnulinux:   ubt %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n", ubt[0], ubt[1],
++				    ubt[2], ubt[3], ubt[4], ubt[5], ubt[6], ubt[7], ubt[8], ubt[9], ubt[10], ubt[11]);
++			}
++		}
+ 	}
+ 	lck_mtx_unlock(&tasks_threads_lock);
+ }

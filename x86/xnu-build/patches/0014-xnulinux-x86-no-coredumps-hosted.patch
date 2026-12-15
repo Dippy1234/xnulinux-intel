@@ -1,0 +1,35 @@
+diff --git a/bsd/kern/kern_core.c b/bsd/kern/kern_core.c
+index a70cc74..d33a22f 100644
+--- a/bsd/kern/kern_core.c
++++ b/bsd/kern/kern_core.c
+@@ -38,6 +38,7 @@
+ #include <mach/thread_status.h>
+ #include <sys/content_protection.h>
+ #include <sys/param.h>
++#include <pexpert/pexpert.h>
+ #include <sys/systm.h>
+ #include <sys/signalvar.h>
+ #include <sys/resourcevar.h>
+@@ -125,6 +126,22 @@ is_coredump_eligible(proc_t core_proc)
+ 	vfs_context_t ctx = vfs_context_current();
+ 	kauth_cred_t cred = vfs_context_ucred(ctx);
+ 
++#if XNULINUX_X86
++	{
++		/*
++		 * Hosted by Linux: no core dumps unless boot-arg xnulinux_coredump=1. A crashed daemon's address space is tens
++		 * of GiB, written through the hosted disk; the boot waits for it. The user-fault report (xnulinux_trace) says
++		 * where it crashed.
++		 */
++		extern struct xnulinux_x86_host *xnulinux_host;
++		int dump = 0;
++
++		if (xnulinux_host != NULL &&
++		    (!PE_parse_boot_argn("xnulinux_coredump", &dump, sizeof(dump)) || dump == 0)) {
++			return EPERM;
++		}
++	}
++#endif
+ 	if (do_coredump == 0 ||         /* Not dumping at all */
+ 	    ((sugid_coredump == 0) &&   /* Not dumping SUID/SGID binaries */
+ 	    ((kauth_cred_getsvuid(cred) != kauth_cred_getruid(cred)) ||

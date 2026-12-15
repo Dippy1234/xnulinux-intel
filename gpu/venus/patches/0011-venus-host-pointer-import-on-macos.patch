@@ -1,0 +1,428 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: venus: VK_EXT_external_memory_host on macOS, the pages reaching the renderer as a dma-buf
+
+An IOSurface (a window, the screen) is memory of the hosted system that the GPU should draw in and sample from as it lies.
+libxnudrm's xnudrm_guest_blob() makes a resource of such pages, for which fki makes a dma-buf on Linux; the renderer imports
+that like any other dma-buf. So the extension is there wherever the renderer takes dma-bufs, and a stock virglrenderer does:
+it never sees a host pointer. The handle type is rewritten in buffers, images and the queries. vkFreeMemory is waited for
+before the pages are let go of.
+
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index 516a14c..5db7d6c 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -308,8 +308,10 @@ vn_device_fix_create_info(const struct vn_device *dev,
+       }
+    }
+ 
++   /* (VK_EXT_external_memory_host, on macOS: the application's pages reach the renderer as a dma-buf) */
+    if (app_exts->KHR_external_memory_fd ||
+-       app_exts->EXT_external_memory_dma_buf || has_wsi) {
++       app_exts->EXT_external_memory_dma_buf ||
++       app_exts->EXT_external_memory_host || has_wsi) {
+       if (physical_dev->external_memory.renderer_handle_type ==
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+          if (!app_exts->EXT_external_memory_dma_buf) {
+@@ -351,6 +353,11 @@ vn_device_fix_create_info(const struct vn_device *dev,
+       block_exts[block_count++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
+    }
+ 
++   if (app_exts->EXT_external_memory_host) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
++   }
++
+    if (app_exts->EXT_device_memory_report) {
+       /* see vn_physical_device_get_native_extensions */
+       block_exts[block_count++] = VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME;
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index d557e3c..4de2135 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -169,6 +169,73 @@ vn_device_memory_import_dma_buf(struct vn_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef VN_XNUDRM
++/* VK_EXT_external_memory_host: the renderer imports the application's pages
++ * as a resource and maps it; the pages stay pinned for as long as it has them
++ */
++static VkResult
++vn_device_memory_import_host_pointer(struct vn_device *dev,
++                                     struct vn_device_memory *mem,
++                                     const VkMemoryAllocateInfo *alloc_info)
++{
++   VkDevice dev_handle = vn_device_to_handle(dev);
++   VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
++   const struct vk_device_memory *mem_vk = &mem->base.vk;
++
++   if (mem_vk->import_handle_type !=
++       VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   struct vn_renderer_bo *bo;
++   VkResult result = vn_renderer_bo_create_from_host_pointer(
++      dev->renderer, alloc_info->allocationSize, mem_vk->host_ptr, &bo);
++   if (result != VK_SUCCESS)
++      return result;
++
++   vn_ring_roundtrip(dev->primary_ring);
++
++   /* the host pointer info is not in the protocol: the encoder skips it */
++   const VkImportMemoryResourceInfoMESA import_memory_resource_info = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA,
++      .pNext = alloc_info->pNext,
++      .resourceId = bo->res_id,
++   };
++   const VkMemoryAllocateInfo memory_allocate_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &import_memory_resource_info,
++      .allocationSize = alloc_info->allocationSize,
++      .memoryTypeIndex = alloc_info->memoryTypeIndex,
++   };
++   /* with its reply: whether the renderer took the pages is the result */
++   result = vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
++                                     &memory_allocate_info, NULL,
++                                     &mem_handle);
++   if (result != VK_SUCCESS) {
++      vn_renderer_bo_unref(dev->renderer, bo);
++      return result;
++   }
++
++   mem->base_bo = bo;
++
++   return VK_SUCCESS;
++}
++
++static void
++vn_device_memory_free_host_pointer(struct vn_device *dev,
++                                   struct vn_device_memory *mem)
++{
++   /* unpin the pages only after the renderer has freed its import of them */
++   struct vn_ring_submit_command ring_submit;
++   vn_submit_vkFreeMemory(dev->primary_ring, 0, vn_device_to_handle(dev),
++                          vn_device_memory_to_handle(mem), NULL,
++                          &ring_submit);
++   if (ring_submit.ring_seqno_valid)
++      vn_ring_wait_seqno(dev->primary_ring, ring_submit.ring_seqno);
++
++   vn_renderer_bo_unref(dev->renderer, mem->base_bo);
++}
++#endif
++
+ static VkResult
+ vn_device_memory_alloc_guest_vram(struct vn_device *dev,
+                                   struct vn_device_memory *mem,
+@@ -386,6 +453,10 @@ vn_AllocateMemory(VkDevice device,
+    } else if (import_fd_info) {
+       result = vn_device_memory_import_dma_buf(dev, mem, pAllocateInfo,
+                                                import_fd_info->fd);
++#ifdef VN_XNUDRM
++   } else if (mem->base.vk.import_handle_type) {
++      result = vn_device_memory_import_host_pointer(dev, mem, pAllocateInfo);
++#endif
+    } else {
+       result = vn_device_memory_alloc(dev, mem, pAllocateInfo);
+       if (result == VK_SUCCESS)
+@@ -416,6 +487,14 @@ vn_FreeMemory(VkDevice device,
+ 
+    vn_device_memory_emit_report(dev, mem, /* is_alloc */ false, VK_SUCCESS);
+ 
++#ifdef VN_XNUDRM
++   if (mem->base.vk.host_ptr) {
++      vn_device_memory_free_host_pointer(dev, mem);
++      vk_device_memory_destroy(&dev->base.vk, pAllocator, &mem->base.vk);
++      return;
++   }
++#endif
++
+    /* ensure renderer side import still sees the resource */
+    vn_device_memory_bo_fini(dev, mem);
+ 
+@@ -452,6 +531,15 @@ vn_MapMemory2(VkDevice device,
+    void *ptr = NULL;
+    VkResult result;
+ 
++#ifdef VN_XNUDRM
++   /* imported by host pointer: the application's own pages */
++   if (mem_vk->host_ptr) {
++      mem->map_end = size == VK_WHOLE_SIZE ? mem_vk->size : offset + size;
++      *ppData = (char *)mem_vk->host_ptr + offset;
++      return VK_SUCCESS;
++   }
++#endif
++
+    /* We don't want to blindly create a bo for each HOST_VISIBLE memory as
+     * that has a cost. By deferring bo creation until now, we can avoid the
+     * cost unless a bo is really needed. However, that means
+@@ -580,6 +668,34 @@ vn_GetMemoryFdKHR(VkDevice device,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef VN_XNUDRM
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_GetMemoryHostPointerPropertiesEXT(
++   VkDevice device,
++   VkExternalMemoryHandleTypeFlagBits handleType,
++   const void *pHostPointer,
++   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   const VkPhysicalDeviceMemoryProperties *mem_props =
++      &dev->physical_device->memory_properties;
++
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
++      return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* the renderer maps what it imports: the memory types it can map */
++   uint32_t mem_type_bits = 0;
++   for (uint32_t i = 0; i < mem_props->memoryTypeCount; i++) {
++      if (mem_props->memoryTypes[i].propertyFlags &
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++         mem_type_bits |= 1u << i;
++   }
++   pMemoryHostPointerProperties->memoryTypeBits = mem_type_bits;
++
++   return VK_SUCCESS;
++}
++#endif
++
+ VkResult
+ vn_get_memory_dma_buf_properties(struct vn_device *dev,
+                                  int fd,
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 720cd52..0a56f2c 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -924,6 +924,11 @@ vn_physical_device_init_properties(struct vn_physical_device *physical_dev)
+    os_get_page_size(&os_page_size);
+    props->minPlacedMemoryMapAlignment = os_page_size;
+ 
++#ifdef VN_XNUDRM
++   /* VK_EXT_external_memory_host */
++   props->minImportedHostPointerAlignment = getpagesize();
++#endif
++
+    /* VK_EXT_physical_device_drm */
+    if (supported_exts->EXT_physical_device_drm)
+       VN_SET_VK_PROPS(props, &renderer_info->drm.props);
+@@ -1124,6 +1129,15 @@ vn_physical_device_init_external_memory(
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+ #endif
+    }
++
++#ifdef VN_XNUDRM
++   /* the application's own pages reach the renderer as a dma-buf of them (xnudrm_guest_blob) */
++   if (physical_dev->external_memory.renderer_handle_type ==
++       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
++      physical_dev->external_memory.host_pointer_handle_type =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   }
++#endif
+ }
+ 
+ static void
+@@ -1247,6 +1261,10 @@ vn_physical_device_get_native_extensions(
+ #if !DETECT_OS_WINDOWS && !defined(VN_XNUDRM)
+    exts->EXT_map_memory_placed = true;
+    exts->EXT_physical_device_drm = true;
++#endif
++#ifdef VN_XNUDRM
++   exts->EXT_external_memory_host =
++      physical_dev->external_memory.host_pointer_handle_type != 0;
+ #endif
+    /* use common implementation */
+    exts->EXT_tooling_info = true;
+@@ -2698,6 +2716,8 @@ vn_sanitize_image_format_properties(
+       physical_dev->external_memory.renderer_handle_type;
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       physical_dev->external_memory.supported_handle_types;
++   const VkExternalMemoryHandleTypeFlagBits host_pointer_handle_type =
++      physical_dev->external_memory.host_pointer_handle_type;
+ 
+    /* sanitize VkExternalMemoryProperties */
+    VkExternalImageFormatProperties *external_props =
+@@ -2705,6 +2725,16 @@ vn_sanitize_image_format_properties(
+    if (external_props) {
+       VkExternalMemoryProperties *mem_props =
+          &external_props->externalMemoryProperties;
++      if (external_info &&
++          external_info->handleType == host_pointer_handle_type) {
++         /* the renderer's answer for a dma-buf: there is only import */
++         mem_props->externalMemoryFeatures &=
++            ~VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++         mem_props->compatibleHandleTypes = host_pointer_handle_type;
++         mem_props->exportFromImportedHandleTypes = host_pointer_handle_type;
++         return;
++      }
++
+       /* export support is via virtgpu but import relies on the renderer */
+       if (!physical_dev->instance->renderer->info.has_dma_buf_import) {
+          mem_props->externalMemoryFeatures &=
+@@ -2815,7 +2845,13 @@ vn_GetPhysicalDeviceImageFormatProperties2(
+    if (external_info && !external_info->handleType)
+       external_info = NULL;
+ 
+-   if (external_info) {
++   /* asked of the renderer as a dma-buf, with any tiling */
++   const bool host_pointer =
++      external_info &&
++      external_info->handleType ==
++         physical_dev->external_memory.host_pointer_handle_type;
++
++   if (external_info && !host_pointer) {
+       if (!(external_info->handleType & supported_handle_types)) {
+          return vn_error(physical_dev->instance,
+                          VK_ERROR_FORMAT_NOT_SUPPORTED);
+@@ -2831,7 +2867,14 @@ vn_GetPhysicalDeviceImageFormatProperties2(
+    }
+ 
+    struct vn_physical_device_image_format_info local_info;
+-   if (external_info) {
++   if (host_pointer) {
++      pImageFormatInfo = vn_physical_device_fix_image_format_info(
++         pImageFormatInfo, renderer_handle_type, &local_info);
++      if (!pImageFormatInfo) {
++         return vn_error(physical_dev->instance,
++                         VK_ERROR_FORMAT_NOT_SUPPORTED);
++      }
++   } else if (external_info) {
+       assert(
+          external_info->handleType !=
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
+@@ -2942,6 +2985,20 @@ vn_GetPhysicalDeviceExternalBufferProperties(
+ 
+    VkExternalMemoryProperties *props =
+       &pExternalBufferProperties->externalMemoryProperties;
++   if (pExternalBufferInfo->handleType &
++       physical_dev->external_memory.host_pointer_handle_type) {
++      /* the renderer's answer for a dma-buf: there is only import */
++      VkPhysicalDeviceExternalBufferInfo dma_buf_info = *pExternalBufferInfo;
++      dma_buf_info.handleType = renderer_handle_type;
++      vn_call_vkGetPhysicalDeviceExternalBufferProperties(
++         ring, physicalDevice, &dma_buf_info, pExternalBufferProperties);
++      props->externalMemoryFeatures &=
++         ~VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++      props->compatibleHandleTypes = pExternalBufferInfo->handleType;
++      props->exportFromImportedHandleTypes = pExternalBufferInfo->handleType;
++      return;
++   }
++
+    if (!(pExternalBufferInfo->handleType & supported_handle_types)) {
+       props->compatibleHandleTypes = pExternalBufferInfo->handleType;
+       props->exportFromImportedHandleTypes = 0;
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+index e7bdc61..31c0633 100644
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -118,6 +118,8 @@ struct vn_physical_device {
+    struct {
+       VkExternalMemoryHandleTypeFlagBits renderer_handle_type;
+       VkExternalMemoryHandleTypeFlags supported_handle_types;
++      /* VK_EXT_external_memory_host's, which the renderer sees as renderer_handle_type; 0 without it */
++      VkExternalMemoryHandleTypeFlagBits host_pointer_handle_type;
+    } external_memory;
+ 
+    VkExternalFenceHandleTypeFlags external_fence_handles;
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+index 902d17e..64ae40a 100644
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -151,6 +151,14 @@ struct vn_renderer_bo_ops {
+                                    VkMemoryPropertyFlags flags,
+                                    struct vn_renderer_bo **out_bo);
+ 
++#ifdef VN_XNUDRM
++   /* a resource made of this process's own pages, pinned until destroy */
++   VkResult (*create_from_host_pointer)(struct vn_renderer *renderer,
++                                        VkDeviceSize size,
++                                        void *ptr,
++                                        struct vn_renderer_bo **out_bo);
++#endif
++
+    bool (*destroy)(struct vn_renderer *renderer, struct vn_renderer_bo *bo);
+ 
+    int (*export_dma_buf)(struct vn_renderer *renderer,
+@@ -347,6 +355,27 @@ vn_renderer_bo_create_from_dma_buf(struct vn_renderer *renderer,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef VN_XNUDRM
++static inline VkResult
++vn_renderer_bo_create_from_host_pointer(struct vn_renderer *renderer,
++                                        VkDeviceSize size,
++                                        void *ptr,
++                                        struct vn_renderer_bo **out_bo)
++{
++   struct vn_renderer_bo *bo;
++   VkResult result =
++      renderer->bo_ops.create_from_host_pointer(renderer, size, ptr, &bo);
++   if (result != VK_SUCCESS)
++      return result;
++
++   assert(vn_refcount_is_valid(&bo->refcount));
++   assert(bo->res_id);
++
++   *out_bo = bo;
++   return VK_SUCCESS;
++}
++#endif
++
+ static inline struct vn_renderer_bo *
+ vn_renderer_bo_ref(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
+ {
+diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_renderer_virtgpu.c
+index 7d2d718..ce65334 100644
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -651,6 +651,37 @@ fail:
+    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ }
+ 
++#ifdef VN_XNUDRM
++/* libxnudrm: a blob resource whose backing is size bytes of this process at ptr, pinned until the GEM handle is closed */
++static VkResult
++virtgpu_bo_create_from_host_pointer(struct vn_renderer *renderer,
++                                    VkDeviceSize size,
++                                    void *ptr,
++                                    struct vn_renderer_bo **out_bo)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++
++   uint32_t gem_handle;
++   uint32_t res_id;
++   if (xnudrm_guest_blob(gpu->fd, ptr, size, &gem_handle, &res_id))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   /* no blob flags: the pages are the application's, never mapped or exported through the renderer */
++   struct virtgpu_bo *bo = util_sparse_array_get(&gpu->bo_array, gem_handle);
++   *bo = (struct virtgpu_bo){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++      },
++      .gem_handle = gem_handle,
++   };
++
++   *out_bo = &bo->base;
++
++   return VK_SUCCESS;
++}
++#endif
++
+ static VkResult
+ virtgpu_bo_create_from_device_memory(
+    struct vn_renderer *renderer,
+@@ -1270,6 +1301,10 @@ virtgpu_init(struct virtgpu *gpu)
+    gpu->base.bo_ops.create_from_device_memory =
+       virtgpu_bo_create_from_device_memory;
+    gpu->base.bo_ops.create_from_dma_buf = virtgpu_bo_create_from_dma_buf;
++#ifdef VN_XNUDRM
++   gpu->base.bo_ops.create_from_host_pointer =
++      virtgpu_bo_create_from_host_pointer;
++#endif
+    gpu->base.bo_ops.destroy = virtgpu_bo_destroy;
+    gpu->base.bo_ops.export_dma_buf = virtgpu_bo_export_dma_buf;
+    gpu->base.bo_ops.export_sync_file =

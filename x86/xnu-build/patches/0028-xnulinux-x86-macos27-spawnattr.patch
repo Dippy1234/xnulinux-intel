@@ -1,0 +1,60 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4324,6 +4324,43 @@
+ 	return 0;
+ }
+ 
++#if XNULINUX_X86
++/*
++ * macOS 27's posix_spawnattr, told by its size: psa_sec_flags has 32 bits and a byte follows it, so what comes after
++ * psa_launch_type lies 8 bytes further on. Read as macOS 26's, the throttle timeout (10 s for most daemons) became the
++ * hard limit of kqworkloops, and the daemons were killed for their eleventh. The extensions' pointers behind these
++ * fields come from the arguments descriptor for either form.
++ */
++#define XNULINUX_SPAWNATTR_27_SIZE      0x100
++#define XNULINUX_SPAWNATTR_27_TAIL      0xac
++
++static int
++xnulinux_spawnattr_27(user_addr_t attrp, struct _posix_spawnattr *psa)
++{
++	struct {
++		uint32_t sec_flags;
++		uint32_t unknown;
++		uint32_t crash_count;
++		uint32_t throttle_timeout;
++		uint32_t kqworkloop_soft_limit;
++		uint32_t kqworkloop_hard_limit;
++		uint32_t conclave_mem_limit;
++	} tail;
++	int error = copyin(attrp + XNULINUX_SPAWNATTR_27_TAIL, &tail, sizeof(tail));
++
++	if (error) {
++		return error;
++	}
++	psa->psa_sec_flags = (uint16_t)tail.sec_flags;
++	psa->psa_crash_count = tail.crash_count;
++	psa->psa_throttle_timeout = tail.throttle_timeout;
++	psa->psa_kqworkloop_soft_limit = tail.kqworkloop_soft_limit;
++	psa->psa_kqworkloop_hard_limit = tail.kqworkloop_hard_limit;
++	psa->psa_conclave_mem_limit = tail.conclave_mem_limit;
++	return 0;
++}
++#endif
++
+ /*
+  * posix_spawn
+  *
+@@ -4476,6 +4513,12 @@
+ 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
++#if XNULINUX_X86
++			if (px_args.attr_size == XNULINUX_SPAWNATTR_27_SIZE &&
++			    (error = xnulinux_spawnattr_27(px_args.attrp, &px_sa)) != 0) {
++				goto bad;
++			}
++#endif
+ 
+ 			imgp->ip_px_sa = &px_sa;
+ 		}

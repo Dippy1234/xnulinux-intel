@@ -1,0 +1,67 @@
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -571,6 +571,63 @@
+ }
+ 
+ /*
++ * Byte channels to Linux processes (/dev/xnu-chanN), for XnuAudio (2) and the Wi-Fi card (3). None of these waits for
++ * the other side: a read gives what is there, a write takes what fits.
++ */
++static LCK_GRP_DECLARE(xnulinux_chan_grp, "xnulinux_chan");
++static LCK_MTX_DECLARE(xnulinux_chan_lock, &xnulinux_chan_grp);
++
++long xnulinux_chan_control(int op, unsigned int channel);
++long xnulinux_chan_read(unsigned int channel, void *buffer, unsigned long size);
++long xnulinux_chan_write(unsigned int channel, const void *bytes, unsigned long length);
++
++static bool
++xnulinux_has_chan(void)
++{
++	return xnulinux_host != NULL && xnulinux_host->version >= 12 && xnulinux_host->chan != NULL;
++}
++
++/* op 0: open, 1: close, 4: state (bit 0: a Linux process has the other end, bit 1: it had, and closed it) */
++long
++xnulinux_chan_control(int op, unsigned int channel)
++{
++	return xnulinux_has_chan() && op != 2 && op != 3 ? (long)xnulinux_host->chan(op, channel, 0) : -19;
++}
++
++long
++xnulinux_chan_read(unsigned int channel, void *buffer, unsigned long size)
++{
++	long long r;
++
++	if (!xnulinux_has_chan()) {
++		return -19;	/* -ENODEV */
++	}
++	lck_mtx_lock(&xnulinux_chan_lock);
++	r = xnulinux_host->chan(2, channel, MIN(size, (unsigned long)xnulinux_host->chan_bounce_size));
++	if (r > 0) {
++		memcpy(buffer, xnulinux_host->chan_bounce, (size_t)r);
++	}
++	lck_mtx_unlock(&xnulinux_chan_lock);
++	return (long)r;
++}
++
++long
++xnulinux_chan_write(unsigned int channel, const void *bytes, unsigned long length)
++{
++	long long r;
++
++	if (!xnulinux_has_chan()) {
++		return -19;	/* -ENODEV */
++	}
++	lck_mtx_lock(&xnulinux_chan_lock);
++	length = MIN(length, (unsigned long)xnulinux_host->chan_bounce_size);
++	memcpy(xnulinux_host->chan_bounce, bytes, length);
++	r = xnulinux_host->chan(3, channel, length);
++	lck_mtx_unlock(&xnulinux_chan_lock);
++	return (long)r;
++}
++
++/*
+  * A debugging aid while XNU is brought up hosted: boot-arg xnulinux_threads=N prints every thread's state, wait
+  * event, process (pid and name), kernel backtrace (saved frame pointers) and, for a user thread, user backtrace N seconds
+  * into the boot, for a boot that waits forever.

@@ -1,0 +1,341 @@
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index 7460cfa..d541197 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -933,6 +933,23 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 		case CPUID_MODEL_COMETLAKE_DT:
+ 			cpufamily = CPUFAMILY_INTEL_COMETLAKE;
+ 			break;
++#if XNULINUX_X86
++		/*
++		 * Hosted by Linux: Intel cores no Mac shipped with. Tiger Lake (the Razer Blade 15 Advanced 2021) and Rocket
++		 * Lake run Ice Lake's code paths (Sunny/Cypress Cove: the same ISA as Ice Lake's Sunny Cove); later ones the
++		 * newest family XNU knows. As OpenCore's CPUID spoofing does on a Hackintosh, without spoofing CPUID.
++		 */
++		case 0x8C:	/* Tiger Lake-U */
++		case 0x8D:	/* Tiger Lake-H */
++		case 0xA7:	/* Rocket Lake */
++			cpufamily = CPUFAMILY_INTEL_ICELAKE;
++			break;
++		default:
++			if (info_p->cpuid_model > CPUID_MODEL_ICELAKE_DT) {
++				cpufamily = CPUFAMILY_INTEL_COMETLAKE;
++			}
++			break;
++#endif
+ 		}
+ 		break;
+ 	}
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index d66e3f8..af39c65 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -124,6 +124,31 @@ extern void xcpm_bootstrap(void);
+ 
+ #include <libkern/kernel_mach_header.h>
+ #include <mach/dyld_kernel_fixups.h>
++#if XNULINUX_X86
++#include <xnulinux_x86/xnulinux_x86_host.h>
++/* Set by the Linux loader (x86/xnu86) before vstart, when XNU runs hosted by Linux */
++struct xnulinux_x86_host *xnulinux_host;
++
++/* The console (pal_serial_putc, osfmk/i386/pal_routines.c): lines through the host */
++static char xnulinux_line[160];
++static unsigned int xnulinux_line_len;
++
++void
++xnulinux_putc(char c)
++{
++	if (c == '\r') {
++		return;
++	}
++	if (c != '\n') {
++		xnulinux_line[xnulinux_line_len++] = c;
++	}
++	if (c == '\n' || xnulinux_line_len == sizeof(xnulinux_line) - 1) {
++		xnulinux_line[xnulinux_line_len] = 0;
++		xnulinux_host->puts(xnulinux_line);
++		xnulinux_line_len = 0;
++	}
++}
++#endif
+ 
+ 
+ int                     debug_task;
+@@ -436,6 +461,35 @@ Idle_PTs_init(void)
+ 	 */
+ 	physmap_base = new_physmap_base;
+ 	physmap_max = new_physmap_max;
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		/*
++		 * Hosted: Linux's kernel half and the world switch's window go into the slots XNU leaves empty, and Linux's
++		 * second-level entries into XNU's own tables of the two slots both use (510: kexts and Linux's ESPFIX
++		 * stacks, 511: XNU's kernel map and Linux's kernel image). docs/x86_64-boot.md.
++		 */
++		for (int i = 256; i < 512; i++) {
++			const unsigned long long *linux_pdpt = i == KERNEL_PML4_INDEX ? xnulinux_host->linux_pdpt511 :
++			    i == KERNEL_KEXTS_INDEX ? xnulinux_host->linux_pdpt510 : NULL;
++
++			if (linux_pdpt != NULL) {
++				pdpt_entry_t *pdpt = i == KERNEL_PML4_INDEX ? IdlePDPT : NULL;
++
++				if (pdpt == NULL) {
++					pdpt = ALLOCPAGES(1);
++					IdlePML4[i] = (uintptr_t)ID_MAP_VTOP(pdpt) | INTEL_PTE_VALID | INTEL_PTE_WRITE;
++				}
++				for (int j = 0; j < 512; j++) {
++					if (!(pdpt[j] & INTEL_PTE_VALID) && (linux_pdpt[j] & INTEL_PTE_VALID)) {
++						pdpt[j] = linux_pdpt[j];
++					}
++				}
++			} else if (!(IdlePML4[i] & INTEL_PTE_VALID)) {
++				IdlePML4[i] = xnulinux_host->kernel_top[i - 256];
++			}
++		}
++	}
++#endif
+ 	set_cr3_raw((uintptr_t)ID_MAP_VTOP(IdlePML4));
+ }
+ 
+@@ -707,6 +761,10 @@ vstart(vm_offset_t boot_args_start)
+ 	 */
+ 
+ 	if (is_boot_cpu) {
++#if XNULINUX_X86
++		/* hosted: the loader's IDT is in place (Linux's NMI, #DF and #MC gates in it) */
++		if (xnulinux_host == NULL)
++#endif
+ 		vstart_idt_init(TRUE);
+ 		postcode(VSTART_IDT_INIT);
+ 
+@@ -714,12 +772,21 @@ vstart(vm_offset_t boot_args_start)
+ 		 * Ensure that any %gs-relative access results in an immediate fault
+ 		 * until gsbase is properly initialized below
+ 		 */
++#if XNULINUX_X86
++		if (xnulinux_host == NULL)
++#endif
+ 		wrmsr64(MSR_IA32_GS_BASE, EARLY_GSBASE_MAGIC);
+ 
+ 		/*
+ 		 * Get startup parameters.
+ 		 */
+ 		kernelBootArgs = (boot_args *)boot_args_start;
++#if XNULINUX_X86
++		if (xnulinux_host != NULL) {
++			xnulinux_host->puts(version);
++			kprintf("xnulinux: hosted vstart, boot args at %#lx: %s\n", boot_args_start, kernelBootArgs->CommandLine);
++		}
++#endif
+ 		lphysfree = kernelBootArgs->kaddr + kernelBootArgs->ksize;
+ 		physfree = (void *)(uintptr_t)((lphysfree + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+ 
+@@ -768,9 +835,15 @@ vstart(vm_offset_t boot_args_start)
+ 
+ 		PE_init_platform(FALSE, kernelBootArgs);
+ 		postcode(PE_INIT_PLATFORM_D);
++#if XNULINUX_X86
++		kprintf("xnulinux: platform expert up, device tree at %#x (%u bytes)\n", kernelBootArgs->deviceTreeP, kernelBootArgs->deviceTreeLength);
++#endif
+ 
+ 		Idle_PTs_init();
+ 		postcode(VSTART_IDLE_PTS_INIT);
++#if XNULINUX_X86
++		kprintf("xnulinux: XNU's own page tables loaded, physical map at %#llx..%#llx\n", (unsigned long long)physmap_base, (unsigned long long)physmap_max);
++#endif
+ 
+ #if KASAN
+ 		/* Init kasan and map whatever was stolen from physfree */
+@@ -791,6 +864,9 @@ vstart(vm_offset_t boot_args_start)
+ 		cpu_desc_load(cpu_datap(0));
+ 
+ 		postcode(VSTART_CPU_MODE_INIT);
++#if XNULINUX_X86
++		kprintf("xnulinux: CPU 0's data at %p\n", cpu_datap(0));
++#endif
+ 		cpu_syscall_init(cpu_datap(0)); /* cpu_syscall_init() will be
+ 		                                 * invoked on the APs
+ 		                                 * via i386_init_slave()
+@@ -822,6 +898,9 @@ vstart(vm_offset_t boot_args_start)
+ 
+ 	early_boot = 0;
+ 	postcode(VSTART_EXIT);
++#if XNULINUX_X86
++	kprintf("xnulinux: vstart done, on to i386_init\n");
++#endif
+ 	x86_init_wrapper(is_boot_cpu ? (uintptr_t) i386_init
+ 	    : (uintptr_t) i386_init_slave,
+ 	    cpu_datap(cpu)->cpu_int_stack_top);
+@@ -957,6 +1036,12 @@ i386_init(void)
+ 		maxmemtouse = ((uint64_t)maxmem) * MB;
+ 	}
+ 
++#if XNULINUX_X86
++	/* hosted: the CPUs the loader gives XNU, not ACPI's MADT (there is no ACPI for XNU) */
++	if (xnulinux_host != NULL) {
++		max_cpus_from_firmware = (unsigned int)xnulinux_host->ncpus;
++	} else
++#endif
+ 	max_cpus_from_firmware = acpi_count_enabled_logical_processors();
+ 
+ 	if (PE_parse_boot_argn("cpus", &cpus, sizeof(cpus))) {
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index 226a721..9c29df9 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -71,21 +71,44 @@ uint64_t        pal_efi_saved_cr3;
+ 
+ 
+ /* Serial routines */
++#if XNULINUX_X86
++/* Hosted by Linux: the serial console is lines through the host (osfmk/i386/i386_init.c) */
++extern struct xnulinux_x86_host *xnulinux_host;
++extern void xnulinux_putc(char c);
++#endif
++
+ int
+ pal_serial_init(void)
+ {
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		return 1;
++	}
++#endif
+ 	return serial_init();
+ }
+ 
+ void
+ pal_serial_putc_nocr(char c)
+ {
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		xnulinux_putc(c);
++		return;
++	}
++#endif
+ 	serial_putc(c);
+ }
+ 
+ void
+ pal_serial_putc(char c)
+ {
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		xnulinux_putc(c);
++		return;
++	}
++#endif
+ 	serial_putc(c);
+ 	if (c == '\n') {
+ 		serial_putc('\r');
+@@ -95,6 +118,11 @@ pal_serial_putc(char c)
+ int
+ pal_serial_getc(void)
+ {
++#if XNULINUX_X86
++	if (xnulinux_host != NULL) {
++		return -1;
++	}
++#endif
+ 	return serial_getc();
+ }
+ 
+diff --git a/osfmk/i386/tsc.c b/osfmk/i386/tsc.c
+index 3addcb6..1287197 100644
+--- a/osfmk/i386/tsc.c
++++ b/osfmk/i386/tsc.c
+@@ -140,6 +140,28 @@ tsc_init(void)
+ {
+ 	boolean_t       N_by_2_bus_ratio = FALSE;
+ 
++#if XNULINUX_X86
++	{
++		/*
++		 * Hosted by Linux: the TSC rate Linux measured (the loader's /efi/platform/TSCFrequency), and the bus as the
++		 * TSC, as on Skylake and later. No ART/CPUID 0x15 arithmetic (Tiger Lake's 38.4 MHz crystal is not the
++		 * 24 MHz XNU assumes) and no hypervisor leaves.
++		 */
++		extern struct xnulinux_x86_host *xnulinux_host;
++		uint64_t hosted;
++
++		if (xnulinux_host != NULL && (hosted = EFI_get_frequency("TSCFrequency")) != 0) {
++			tscFreq = busFreq = hosted;
++			tscFCvtt2n = busFCvtt2n = ((1 * Giga) << 32) / tscFreq;
++			tscFCvtn2t = busFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / tscFCvtt2n;
++			tscGranularity = 1;
++			bus2tsc = tmrCvt(busFCvtt2n, tscFCvtn2t);
++			kprintf("xnulinux: TSC %llu Hz (from Linux)\n", tscFreq);
++			return;
++		}
++	}
++#endif
++
+ 	if (cpuid_vmm_present()) {
+ 		kprintf("VMM vendor %s TSC frequency %u KHz bus frequency %u KHz\n",
+ 		    cpuid_vmm_family_string(),
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 0eae1f6..e617389 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -54,6 +54,9 @@
+  * the rights to redistribute these changes.
+  */
+ 
++#if XNULINUX_X86
++#include <xnulinux_x86/xnulinux_x86_host.h>
++#endif
+ #include <mach_assert.h>
+ #include <mach_kdp.h>
+ #include <kdp/kdp.h>
+@@ -754,6 +757,13 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ 	 * The rest of the cores are halted by IPI if possible; if that
+ 	 * fails it will fall back to dbgwrap.
+ 	 */
++#if XNULINUX_X86
++	/* hosted: XNU's IDT is not in charge of int3 yet, so go where its trap handler would */
++	extern struct xnulinux_x86_host *xnulinux_host;
++	if (xnulinux_host != NULL) {
++		handle_debugger_trap(3 /* T_INT3 */, 0, 0, NULL);
++	} else
++#endif
+ 	TRAP_DEBUGGER;
+ 
+ 	ret = CPUDEBUGGERRET;
+@@ -1370,6 +1380,36 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++#if XNULINUX_X86
++	{
++		/* hosted by Linux: give the CPU back instead of spinning with interrupts off (Linux waits on it) */
++		extern struct xnulinux_x86_host *xnulinux_host;
++
++		if (xnulinux_host != NULL) {
++			/* the panic log, line by line, then back to Linux */
++			char line[200];
++			unsigned int n = 0;
++
++			for (char *p = debug_buf_base; p != NULL && p < debug_buf_ptr; p++) {
++				if (*p != '\n' && n < sizeof(line) - 1) {
++					line[n++] = *p;
++					continue;
++				}
++				line[n] = 0;
++				xnulinux_host->puts(line);
++				n = 0;
++				if (*p != '\n') {
++					line[n++] = *p;
++				}
++			}
++			if (n) {
++				line[n] = 0;
++				xnulinux_host->puts(line);
++			}
++			xnulinux_host->stop(0xdead);
++		}
++	}
++#endif
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
