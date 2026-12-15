@@ -13,6 +13,9 @@ macOS 27 on a Razer Blade 15 laptop, with graphics on the Intel GPU and the NVID
 - **[macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)**, whose toolchain and XNU tree the kernel is built
   with, and whose display, Ethernet and input kexts this fork's kexts started from.
 
+- **[hao](https://github.com/lythka/hao)** (MIT), which builds macOS 27 for Intel Macs: its translation for macOS 27's
+  Apple-silicon-only programs, its sandbox-profile table and its display fixes are what let macOS 27 run here.
+
 ## The NVIDIA GPU
 
 - **[nvdriver](https://github.com/nvdriver/nvdriver)** (`nvidia_rs`), a clean-room Rust Linux kernel driver for NVIDIA
