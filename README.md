@@ -1,4 +1,6 @@
-# macOS 27 on an Intel laptop, hosted by the Linux kernel
+# xnulinux-intel
+
+**macOS 27 on an Intel laptop, hosted by the Linux kernel.**
 
 This project runs **macOS 27.2.1** on a Razer Blade 15 laptop with Linux as the only operating system underneath: no virtual machine, no Hackintosh
 bootloader. Apple's kernel, XNU, is loaded into Linux as a kernel module. macOS's programs then run directly on the
