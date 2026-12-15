@@ -1,8 +1,6 @@
 # Credits
 
-This is a fork of **[xnulinux](https://github.com/AFK-surf/xnulinux)** by Heyang Zhou and contributors, which runs
-XNU as a module inside Linux. Everything here builds on their work. This fork adds an x86_64 (Intel) port that runs
-macOS 27 on a Razer Blade 15 laptop, with graphics on the Intel GPU and the NVIDIA GPU available to apps.
+Based on **[xnulinux](https://github.com/AFK-surf/xnulinux)** by Heyang Zhou and contributors.
 
 ## The macOS kernel
 
@@ -11,7 +9,7 @@ macOS 27 on a Razer Blade 15 laptop, with graphics on the Intel GPU and the NVID
   This repository's changes to XNU are patch files under `x86/xnu-build/patches/`.
   macOS itself, its kexts and its system disk are Apple's and are not included: you bring them from your own Mac.
 - **[macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)**, whose toolchain and XNU tree the kernel is built
-  with, and whose display, Ethernet and input kexts this fork's kexts started from.
+  with, and whose display, Ethernet and input kexts this project's kexts started from.
 
 - **[hao](https://github.com/lythka/hao)** (MIT), which builds macOS 27 for Intel Macs: its translation for macOS 27's
   Apple-silicon-only programs, its sandbox-profile table and its display fixes are what let macOS 27 run here.
@@ -19,7 +17,7 @@ macOS 27 on a Razer Blade 15 laptop, with graphics on the Intel GPU and the NVID
 ## The NVIDIA GPU
 
 - **[nvdriver](https://github.com/nvdriver/nvdriver)** (`nvidia_rs`), a clean-room Rust Linux kernel driver for NVIDIA
-  GPUs, Maxwell to Blackwell (MIT). It drives the RTX 3080 Laptop on Linux. This fork's discrete-GPU worker
+  GPUs, Maxwell to Blackwell (MIT). It drives the RTX 3080 Laptop on Linux. This project's discrete-GPU worker
   (`x86/tools/xnu-dgpu-worker.sh`) runs on top of it; none of nvdriver's code is copied here. Thanks to its
   contributors and to the RTX 3080 Laptop report in their issue tracker, which gave the working options.
 
@@ -36,8 +34,8 @@ macOS 27 on a Razer Blade 15 laptop, with graphics on the Intel GPU and the NVID
 
 - **[Mbed TLS](https://github.com/Mbed-TLS/mbedtls)** for the corecrypto kext.
 - **Linux**, whose drivers do the real work: Wi-Fi, sound, input, storage and the GPUs.
-- Contributors to this fork's branch, including akinazuki.
-- Much of the x86_64 port was written with Claude (Anthropic), at the direction of this fork's owner.
+- akinazuki, for contributions to this project.
+- Much of the x86_64 port was written with Claude (Anthropic), at the direction of this project's owner.
 
 Apple, macOS, Metal and XNU are trademarks of Apple Inc. NVIDIA and GeForce RTX are trademarks of NVIDIA Corporation.
 This project is not affiliated with or endorsed by Apple, NVIDIA or Razer.

@@ -1,7 +1,6 @@
 # macOS 27 on an Intel laptop, hosted by the Linux kernel
 
-This is an **x86_64 (Intel) port of [xnulinux](https://github.com/AFK-surf/xnulinux)**. It runs **macOS 27.2.1** on a
-Razer Blade 15 laptop with Linux as the only operating system underneath: no virtual machine, no Hackintosh
+This project runs **macOS 27.2.1** on a Razer Blade 15 laptop with Linux as the only operating system underneath: no virtual machine, no Hackintosh
 bootloader. Apple's kernel, XNU, is loaded into Linux as a kernel module. macOS's programs then run directly on the
 CPU, beside Linux's own, and Linux's drivers do the hardware.
 
@@ -35,10 +34,9 @@ CPU, beside Linux's own, and Linux's drivers do the hardware.
 Not yet: joining Wi-Fi from macOS's own menu, Bluetooth, sleep and wake, and the full speed of a real Mac (the desktop
 draws at about 17 frames a second in a heavy test at 1080p; making each drawing call cheaper is the next step).
 
-## How we got it running
+## How it works
 
-The original xnulinux runs XNU inside arm64 Linux. Intel needed most of it done again. In order, each step tested in
-QEMU before the laptop (the full log, with what failed and why: [`docs/x86_64-boot.md`](docs/x86_64-boot.md)):
+In order, each step tested in QEMU before the laptop (the full log, with what failed and why: [`docs/x86_64-boot.md`](docs/x86_64-boot.md)):
 
 1. **Two kernels on one CPU.** A small stand-in kernel (`x86/fxk`) proved that Linux can hand an Intel CPU to a foreign
    kernel, with its own page tables, interrupts and system calls, and take it back.
@@ -63,7 +61,7 @@ QEMU before the laptop (the full log, with what failed and why: [`docs/x86_64-bo
 9. **Metal 4 and the RTX 3080.** Metal 4's command model on the same bridge, and the RTX 3080, woken only when an app
    needs it, through nvdriver.
 
-Much of this port was written with Claude (Anthropic), at the direction of the laptop's owner, who does not program.
+Much of this project was written with Claude (Anthropic), at the direction of the laptop's owner, who does not program.
 
 ## Trying it
 
@@ -79,10 +77,11 @@ Apple's kexts from a macOS 26 Kernel Debug Kit. Where to start:
 
 ## Licenses and credits
 
-The Linux side is GPL and the XNU side APSL-2.0, kept apart as the original project does: [`LICENSE`](LICENSE) says which
-directory is under which license. This fork builds on the work of many others, named in [`CREDITS.md`](CREDITS.md):
-above all the original [xnulinux](https://github.com/AFK-surf/xnulinux) by Heyang Zhou and contributors, Apple's
-[XNU](https://github.com/apple-oss-distributions/xnu), [nvdriver](https://github.com/nvdriver/nvdriver),
-[hao](https://github.com/lythka/hao) and [metal2vulkan](https://github.com/steelbrain/metal2vulkan).
+The Linux side is GPL and the XNU side APSL-2.0, kept apart: [`LICENSE`](LICENSE) says which directory is under which
+license. Credits: [`CREDITS.md`](CREDITS.md), among them Apple's [XNU](https://github.com/apple-oss-distributions/xnu),
+[nvdriver](https://github.com/nvdriver/nvdriver), [hao](https://github.com/lythka/hao) and
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan).
+
+Based on [xnulinux](https://github.com/AFK-surf/xnulinux) by Heyang Zhou and contributors.
 
 The screenshot shows Apple's macOS interface, which is Apple's. Apple, macOS, Metal and XNU are trademarks of Apple Inc.
