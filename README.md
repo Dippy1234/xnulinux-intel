@@ -26,7 +26,7 @@ tested the code. You can use Claude the same way to build on this.
 | | |
 |---|---|
 | Laptop | Razer Blade 15 Advanced (2021): Core i7-11800H, 64 GB of memory |
-| Linux | Arch Linux, Linux 7.3 |
+| Linux | Arch Linux or Fedora, Linux 7.3 (macOS 27 runs on Arch Linux; Fedora ran the earlier macOS 26 stages) |
 | macOS | 27.2.1 (26B131), on Apple's XNU `xnu-12377.121.6` (the macOS 26.5 source) built for Intel |
 | Display | the laptop's panel through the Intel UHD Graphics, up to 240 Hz |
 | Second GPU | RTX 3080 Laptop, available to apps through [nvdriver](https://github.com/nvdriver/nvdriver) |
@@ -74,6 +74,9 @@ In order, each step tested in QEMU before the laptop (the full log, with what fa
    needs it, through nvdriver.
 
 ## Trying it
+
+It works on **Fedora** and **Arch Linux** (Linux 7.3). The kernel modules are built against the running kernel, so
+install its headers first: `sudo dnf install kernel-devel` on Fedora, `sudo pacman -S linux-headers` on Arch.
 
 You need an Intel CPU that is not affected by Meltdown (`/sys/devices/system/cpu/vulnerabilities/meltdown` says "Not
 affected"), 4-level paging, Secure Boot off (or modules you sign yourself), and your own copy of macOS 27 and of
