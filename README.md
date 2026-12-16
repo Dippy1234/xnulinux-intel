@@ -8,7 +8,8 @@ CPU, beside Linux's own, and Linux's drivers do the hardware.
 
 ![macOS 27 on the Razer: the desktop, Safari, and a window drawn with Metal 4](docs/images/macos27-razer.png)
 
-*macOS 27.2.1 hosted by Linux: the desktop, Safari, and a test window drawn with Metal 4 on the Intel GPU.*
+*macOS 27.2.1: the desktop, Safari, and a test window drawn with Metal 4 on the Intel GPU. Taken in the QEMU test
+machine used to try each change before the laptop; on the laptop, macOS runs with no virtual machine.*
 
 > **Experimental.** It works on one laptop, its owner's. Expect crashes; keep backups.
 > **No Apple software is included**, and neither is the part that unlocks Apple's protected programs: see
