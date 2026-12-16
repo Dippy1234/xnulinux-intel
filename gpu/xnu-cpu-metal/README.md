@@ -69,7 +69,7 @@ between queues, commit feedback, function constants and pipelines made behind th
 Intel UHD GT1 fails cleanly with an error and runs nothing: ray tracing (acceleration structures, which Intel UHD GT1 lacks
 Vulkan hardware extensions for) and Apple's machine learning pipelines/encoders.
 
-- The device answers YES to `supportsFamily:` for `MTLGPUFamilyMetal3` and `MTLGPUFamilyMetal4` (so macOS System Information
+- **This is not full Metal 4.** The device answers YES to `supportsFamily:` for `MTLGPUFamilyMetal3` and `MTLGPUFamilyMetal4` (so macOS System Information
   reports `Metal Support: Metal 4` and apps take Metal 4 paths), while ray tracing and ML encoder calls still return clean
   unsupported errors on Intel UHD GT1.
 - `-signalDrawable:` waits on the CPU until the queue's work is done; a program that calls it behind a `-waitForEvent:` of

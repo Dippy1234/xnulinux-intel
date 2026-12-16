@@ -29,8 +29,12 @@ CPU, beside Linux's own, and Linux's drivers do the hardware.
 
 - Start to the sign-in screen in about 30 seconds, then the desktop, Finder, Dock, Spotlight, Safari, Maps, YouTube with
   sound, internet, keyboard and touchpad.
-- Metal on the Intel GPU, through Vulkan: the desktop and apps' windows are drawn by the GPU. Metal 4's command model
-  (queues, argument tables, residency sets, the compiler) works too.
+- Metal on the Intel GPU, through Vulkan: the desktop and apps' windows are drawn by the GPU. Most of Metal 4's
+  API works too (its command queues, argument tables, residency sets, the compiler, mesh and tile shaders).
+- **Metal 4 on the Intel GPU is not full Metal 4.** macOS is told the GPU supports Metal 3 and Metal 4, so apps take
+  those paths, but ray tracing and Apple's machine-learning encoders are not there (this Intel GPU has no ray tracing
+  hardware for Vulkan), and not every Metal 3/4 requirement of Apple's is met. An app that needs a missing part gets an
+  error or may not work.
 - 48 GB of the laptop's memory for macOS.
 
 Not yet: joining Wi-Fi from macOS's own menu, Bluetooth, sleep and wake, and the full speed of a real Mac (the desktop
@@ -60,7 +64,7 @@ In order, each step tested in QEMU before the laptop (the full log, with what fa
    layout (six times faster than rows of pixels), and one copy a frame instead of two.
 8. **Faster and smoother.** Signature checks, disk reads and memory set up in parallel: the sign-in screen came in about
    20 seconds instead of 67. The thread that waits for the GPU sleeps instead of spinning.
-9. **Metal 4 and the RTX 3080.** Metal 4's command model on the same bridge, and the RTX 3080, woken only when an app
+9. **Metal 4 and the RTX 3080.** Most of Metal 4's API on the same bridge (not all of it), and the RTX 3080, woken only when an app
    needs it, through nvdriver.
 
 Much of this project was written with Claude (Anthropic), at the direction of the laptop's owner, who does not program.
