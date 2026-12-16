@@ -15,6 +15,12 @@ CPU, beside Linux's own, and Linux's drivers do the hardware.
 > [Unlocking Apple's protected programs](docs/x86_64-boot.md#unlocking-apples-protected-programs). This is not a
 > download that installs macOS. Not affiliated with Apple, NVIDIA or Razer.
 
+## Built with Claude
+
+This project was built with [Claude](https://claude.com/claude-code), Anthropic's AI. The laptop's owner does not
+program: they set the goals, ran every test on the real machine and decided what to keep, and Claude wrote, built and
+tested the code. You can use Claude the same way to build on this.
+
 ## The machine
 
 | | |
@@ -66,8 +72,6 @@ In order, each step tested in QEMU before the laptop (the full log, with what fa
    20 seconds instead of 67. The thread that waits for the GPU sleeps instead of spinning.
 9. **Metal 4 and the RTX 3080.** Most of Metal 4's API on the same bridge (not all of it), and the RTX 3080, woken only when an app
    needs it, through nvdriver.
-
-Much of this project was written with Claude (Anthropic), at the direction of the laptop's owner, who does not program.
 
 ## Trying it
 
