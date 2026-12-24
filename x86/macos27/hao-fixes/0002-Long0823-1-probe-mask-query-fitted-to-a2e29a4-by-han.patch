@@ -1,0 +1,183 @@
+From f9f30b18703f05749a120ac89a1c279e9f0c5448 Mon Sep 17 00:00:00 2001
+From: Dippy1234 <103815556+Dippy1234@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:07:55 +0000
+Subject: [PATCH 2/2] Long0823-1: probe-mask-query, fitted to a2e29a4 by hand
+ (fields at the end of hao_thread)
+
+---
+ include/hao/runtime.h   |  8 ++++++++
+ src/runtime.c           |  1 +
+ src/signals.c           | 45 +++++++++++++++++++++++++++++++++++++----
+ tests/guest/heapprobe.c | 26 ++++++++++++++++++++++--
+ 4 files changed, 74 insertions(+), 6 deletions(-)
+
+diff --git a/include/hao/runtime.h b/include/hao/runtime.h
+index 6080a19..2e7c595 100644
+--- a/include/hao/runtime.h
++++ b/include/hao/runtime.h
+@@ -133,6 +133,14 @@ typedef struct hao_thread {
+     /* runtime.c callback_plain / callback_swift_run: the guest function native code is calling (0: none),
+      * for the same records; a nested callback's is restored when it returns */
+     uint64_t callback_guest;
++    /* hao_probe_safe's kernel mask query, cached while nothing that can
++     * change the mask has run: the answer and the counters it was taken
++     * at (signals.c). Cleared by mask_changed/sync_mask_from and by a
++     * segment longjmp re-entry. (Long0823-1's probe-mask-query, placed at
++     * the end here so the fields before keep their offsets.) */
++    uint64_t probe_cache_calls, probe_cache_callbacks;
++    int probe_cache_depth, probe_cache_nest;
++    int probe_cache_valid, probe_cache_safe;
+ } hao_thread;
+ 
+ /* Frames at segment depth `depth` and deeper were abandoned (a nonlocal jump or an exception): a cache
+diff --git a/src/runtime.c b/src/runtime.c
+index 8287d5d..0276aed 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -938,6 +938,7 @@ void hao_run(hao_thread *t, const hao_cpu *outer)
+     if (_setjmp(seg.jb)) {
+         t->swift_values = seg.swift_values_at_entry;
+         t->cpu_saves_n = seg.cpu_saves_at_entry;   /* saves of the skipped native-to-guest calls */
++        t->probe_cache_valid = 0;   /* a jump out of a native handler: the probe mask query with it (signals.c) */
+         /* frames above this hao_run are gone, among them an interrupted cache store at this depth or deeper */
+         hao_ncache_abandon(t, seg.depth);
+     }
+diff --git a/src/signals.c b/src/signals.c
+index 5e2b363..30cc870 100644
+--- a/src/signals.c
++++ b/src/signals.c
+@@ -631,7 +631,7 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
+ static void sync_mask_from(hao_thread *t, const void *ctx)
+ {
+     const ucontext_t *uc = ctx;
+-    if (uc) t->sync_masked = sigismember(&uc->uc_sigmask, SIGSEGV) == 1 || sigismember(&uc->uc_sigmask, SIGBUS) == 1;
++    if (uc) { t->sync_masked = sigismember(&uc->uc_sigmask, SIGSEGV) == 1 || sigismember(&uc->uc_sigmask, SIGBUS) == 1; t->probe_cache_valid = 0; }
+ }
+ 
+ static bool synchronous(int sig, const siginfo_t *si)
+@@ -1061,7 +1061,27 @@ static int hao_native_sigaction(int sig, const struct sigaction *act, struct sig
+  * signal whose sa_mask holds SIGSEGV or SIGBUS (libhao_identity's sigaction
+  * reports it) turns the reads off for the process, and so does a process
+  * without libhao_identity's hooks or with HAO_NO_PROBE=1. Callers then use
+- * mach_vm_read_overwrite, which never faults. */
++ * mach_vm_read_overwrite, which never faults.
++ *
++ * That tracking has holes: a mask changed without a mask call the
++ * interposers see -- native framework code calling __pthread_sigmask,
++ * a siglongjmp restoring a blocked mask inside libsystem, a mask the
++ * kernel set for a workqueue thread -- leaves sync_masked saying
++ * deliverable while the kernel blocks them, and the next probed
++ * argument spins at hao_probe_read8's load forever (Zed 1.33 on
++ * GoldenGate: 13 threads, ~800% CPU, every sample at that load).
++ * So hao_probe_safe does not trust the tracking: it asks the kernel
++ * for the thread's mask, cached only while no native call, callback,
++ * segment change or tracked mask change has intervened (the counters
++ * in hao_thread), which keeps one query per native-call argument
++ * scan. (Long0823-1's probe-mask-query, fitted to this older
++ * hao_probe_safe: a native handler that masks them still turns the
++ * reads off, as before.) */
++/* Kit completeness gates check for this marker so a payload built
++ * without the probe mask query cannot look complete. */
++__attribute__((used, section("__TEXT,__hao_probe")))
++static const char hao_probe_mask_query_marker[] = "hao-probe-mask-query";
++
+ static int probe_off = 1;   /* until the hooks are registered */
+ uint64_t hao_probe_faults;
+ const uint64_t *hao_vm_gen;
+@@ -1069,14 +1089,31 @@ const uint64_t *hao_vm_gen;
+ static void mask_changed(int blocked)
+ {
+     hao_thread *t = hao_current_peek();
+-    if (t) t->sync_masked = blocked;
++    if (t) { t->sync_masked = blocked; t->probe_cache_valid = 0; }
+ }
+ 
+ static void handler_mask_sync(void) { __atomic_store_n(&probe_off, 1, __ATOMIC_RELAXED); }
+ 
+ bool hao_probe_safe(const hao_thread *t)
+ {
+-    return t && !t->sig_nest && !t->sync_masked && !__atomic_load_n(&probe_off, __ATOMIC_RELAXED);
++    if (!t || t->sig_nest || __atomic_load_n(&probe_off, __ATOMIC_RELAXED)) return false;
++    hao_thread *w = (hao_thread *)t;   /* this thread's own state */
++    if (w->probe_cache_valid && w->probe_cache_calls == t->native_calls &&
++        w->probe_cache_callbacks == t->callbacks && w->probe_cache_depth == t->depth &&
++        w->probe_cache_nest == t->sig_nest)
++        return w->probe_cache_safe;
++    /* the thread's mask as the kernel has it, not as the tracking
++     * believes it (a mask call cannot fail with a NULL set) */
++    sigset_t cur;
++    bool blocked = pthread_sigmask(SIG_BLOCK, NULL, &cur) || sigismember(&cur, SIGSEGV) == 1 || sigismember(&cur, SIGBUS) == 1;
++    w->sync_masked = blocked;
++    w->probe_cache_calls = t->native_calls;
++    w->probe_cache_callbacks = t->callbacks;
++    w->probe_cache_depth = t->depth;
++    w->probe_cache_nest = t->sig_nest;
++    w->probe_cache_safe = !blocked;
++    w->probe_cache_valid = 1;
++    return !blocked;
+ }
+ 
+ /* xnu's handle_ux_exception (bsd/uxkern/ux_exception.c): a KERN_PROTECTION_FAILURE whose address lies in
+diff --git a/tests/guest/heapprobe.c b/tests/guest/heapprobe.c
+index c8d3350..9b841bd 100644
+--- a/tests/guest/heapprobe.c
++++ b/tests/guest/heapprobe.c
+@@ -9,10 +9,14 @@
+ //            invoked by libdispatch (must reach native code as a thunk); and on a
+ //            PROT_NONE page passed first, then mapped over (mmap) or made readable (mprotect)
+ //   masked   the same with SIGSEGV and SIGBUS blocked in the thread
++//   untracked the same blocked through __pthread_sigmask, which the
++//            mask tracking does not see (Zed's spin: hao_probe_safe
++//            must ask the kernel, not trust the tracking)
+ //   handler  the noise call inside a SIGUSR1 handler whose sa_mask is full
+ //   bench    ns per native call with 8 non-block heap values (stderr only)
+ // Usage: heapprobe [SECTION...] (default: noise blocks masked handler)
+ #include <dispatch/dispatch.h>
++#include <dlfcn.h>
+ #include <mach/mach_time.h>
+ #include <pthread.h>
+ #include <signal.h>
+@@ -141,6 +145,23 @@ static void masked(void)
+     sigprocmask(SIG_SETMASK, &o, NULL);
+ }
+ 
++static void untracked(void)
++{
++    int (*fn)(int, const sigset_t *, sigset_t *) =
++        (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_DEFAULT, "__pthread_sigmask");
++    if (!fn) { printf("untracked: no __pthread_sigmask\n"); return; }
++    sigset_t s, o;
++    sigemptyset(&s);
++    sigaddset(&s, SIGSEGV);
++    sigaddset(&s, SIGBUS);
++    fn(SIG_BLOCK, &s, &o);
++    fresh_values();
++    printf("untracked: ");
++    noise();
++    blocks();
++    fn(SIG_SETMASK, &o, NULL);
++}
++
+ static volatile long handler_r = -1;
+ static void on_usr1(int sig)
+ {
+@@ -189,13 +210,14 @@ int main(int argc, char **argv)
+     native12 = (fn12)(void *)labs;
+     make_values();
+     setvbuf(stdout, NULL, _IOLBF, 0);
+-    const char *all[] = {"noise", "blocks", "masked", "handler"};
+-    int n = argc > 1 ? argc - 1 : 4;
++    const char *all[] = {"noise", "blocks", "masked", "untracked", "handler"};
++    int n = argc > 1 ? argc - 1 : 5;
+     for (int i = 0; i < n; i++) {
+         const char *s = argc > 1 ? argv[i + 1] : all[i];
+         if (!strcmp(s, "noise")) noise();
+         else if (!strcmp(s, "blocks")) blocks();
+         else if (!strcmp(s, "masked")) masked();
++        else if (!strcmp(s, "untracked")) untracked();
+         else if (!strcmp(s, "handler")) handler();
+         else if (!strcmp(s, "bench")) bench();
+         else { fprintf(stderr, "unknown section %s\n", s); return 2; }
+-- 
+2.56.1
+

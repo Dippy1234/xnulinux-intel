@@ -1,0 +1,222 @@
+hao_probe_safe asks the kernel for the signal mask.
+
+Measured on GoldenGate run 38 (2026-12-21): Zed 1.33 onboarding
+renders and its CLI works, but the process spins at ~800% CPU
+across 13 threads, every sample at hao_probe_read8's load.
+
+Root cause: hao_probe_safe trusted hao's own mask tracking
+(sync_masked, maintained by the libhao_identity mask interposers).
+A mask changed without a call the interposers see -- native
+framework code calling __pthread_sigmask, a handler installed past
+the interposers whose sa_mask blocks SIGSEGV/SIGBUS, a siglongjmp
+restoring a blocked mask inside libsystem, a mask the kernel set
+for a workqueue thread -- leaves the tracking saying deliverable
+while the kernel blocks them, and the next probed argument spins
+at the faulting load forever because the fault is never delivered.
+
+Fix: hao_probe_safe asks the kernel for the thread's mask with
+pthread_sigmask instead of trusting the tracking, cached only
+while no native call, callback, segment change or tracked mask
+change has intervened (counters in hao_thread; cleared by
+mask_changed, sync_mask_from, and segment longjmp re-entry), which
+keeps one query per native-call argument scan. The tracking
+remains as the record mask_changed maintains. heapprobe gains an
+"untracked" section that blocks SIGSEGV/SIGBUS through
+__pthread_sigmask, past the interposers. The hao-probe-mask-query
+marker string is what the kit and toolchain gates check.
+
+Verified so far: heapprobe passes including the untracked
+section. Cost: heap-candidate native calls measured 307 -> 1176 ns
+in the heapprobe bench. Guest Zed CPU is verified on the combined
+fresh install (see validation record), not by this patch alone.
+
+Apply on top of hao-runtime HEAD + sdk26/narrowret-iconservices/
+narrowret-rendering/avx512-resume/app-identities/export-trie-empty-edge/
+vlc-electron-homebrew/videotoolbox-callback/bare-dlopen-runpath/
+image-16k-slide patches, then rebuild libhao and regenerate
+kit/toolchain.
+Built 2026-12-21 in the Tahoe guest as part of the combined rebuild (d25585f + full stack incl. videotoolbox-callback, bare-dlopen-runpath, image-16k-slide, probe-mask-query):
+libhao sha256 8ba531eb22411a447c621a626ac0f58709ea05ca9511569c0bf41358eabf9c3a,
+all other build products hash-identical to the previous build.
+
+diff --git a/include/hao/runtime.h b/include/hao/runtime.h
+index cd1bf61..08541c6 100644
+--- a/include/hao/runtime.h
++++ b/include/hao/runtime.h
+@@ -127,6 +127,13 @@ typedef struct hao_thread {
+      * created, kept by libhao_identity's pthread_sigmask/sigprocmask
+      * interposers): hao_probe_read8 must not fault then */
+     int sync_masked;
++    /* hao_probe_safe's kernel mask query, cached while nothing that can
++     * change the mask has run: the answer and the counters it was taken
++     * at (signals.c). Cleared by mask_changed/sync_mask_from and by a
++     * segment longjmp re-entry. */
++    uint64_t probe_cache_calls, probe_cache_callbacks;
++    int probe_cache_depth, probe_cache_nest;
++    int probe_cache_valid, probe_cache_safe;
+     /* jit.c: the thread's jump cache, one slot per low part of a branch
+      * target, and one miss record (two words) per slot behind them (zero
+      * until the thread first runs translated code), followed by a small
+diff --git a/src/runtime.c b/src/runtime.c
+index 8290e55..25caa8a 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -1352,6 +1352,7 @@ void hao_run(hao_thread *t, const hao_cpu *outer)
+         seg.async_target = 0;
+         seg.async_resume = false;
+         seg.sync_state = HAO_SYNC_UNKNOWN;   /* a jump out of a native handler keeps its mask */
++        t->probe_cache_valid = 0;   /* and the probe mask query with it (signals.c) */
+         t->swift_values = seg.swift_values_at_entry;
+         t->cpu_saves_n = seg.cpu_saves_at_entry;   /* saves of the skipped native-to-guest calls */
+         /* frames above this hao_run are gone, among them an interrupted cache store at this depth or deeper */
+diff --git a/src/signals.c b/src/signals.c
+index c63a83a..d52fd25 100644
+--- a/src/signals.c
++++ b/src/signals.c
+@@ -742,7 +742,7 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
+ static void sync_mask_from(hao_thread *t, const void *ctx)
+ {
+     const ucontext_t *uc = ctx;
+-    if (uc) t->sync_masked = sigismember(&uc->uc_sigmask, SIGSEGV) == 1 || sigismember(&uc->uc_sigmask, SIGBUS) == 1;
++    if (uc) { t->sync_masked = sigismember(&uc->uc_sigmask, SIGSEGV) == 1 || sigismember(&uc->uc_sigmask, SIGBUS) == 1; t->probe_cache_valid = 0; }
+ }
+ 
+ static bool synchronous(int sig, const siginfo_t *si)
+@@ -1179,33 +1179,64 @@ static int hao_native_sigaction(int sig, const struct sigaction *act, struct sig
+  * mask, and the reads are off inside a segment that runs with them
+  * blocked. A process without libhao_identity's hooks or with
+  * HAO_NO_PROBE=1 has them off. Callers then use mach_vm_read_overwrite,
+- * which never faults. */
++ * which never faults.
++ *
++ * That tracking has holes: a mask changed without a mask call the
++ * interposers see -- native framework code calling __pthread_sigmask,
++ * a handler installed past the interposers whose sa_mask blocks them,
++ * a siglongjmp restoring a blocked mask inside libsystem, a mask the
++ * kernel set for a workqueue thread -- leaves sync_masked saying
++ * deliverable while the kernel blocks them, and the next probed
++ * argument spins at hao_probe_read8's load forever (Zed 1.33 on
++ * GoldenGate: 13 threads, ~800% CPU, every sample at that load).
++ * So hao_probe_safe does not trust the tracking: it asks the kernel
++ * for the thread's mask, cached only while no native call, callback,
++ * segment change or tracked mask change has intervened (the counters
++ * in hao_thread), which keeps one query per native-call argument
++ * scan. The tracking remains as the record mask_changed maintains
++ * and as the answer sync_mask_from restores. */
+ static int probe_off = 1;   /* until the hooks are registered */
+ static int handler_masks;   /* a native handler with SIGSEGV or SIGBUS in its sa_mask was installed */
+ uint64_t hao_probe_faults;
+ const uint64_t *hao_vm_gen;
+ 
++/* Kit completeness gates check for this marker so a payload built
++ * without the probe mask query cannot look complete. */
++__attribute__((used, section("__TEXT,__hao_probe")))
++static const char hao_probe_mask_query_marker[] = "hao-probe-mask-query";
++
+ static void mask_changed(int blocked)
+ {
+     hao_thread *t = hao_current_peek();
+-    if (t) t->sync_masked = blocked;
++    if (t) { t->sync_masked = blocked; t->probe_cache_valid = 0; }
+ }
+ 
+ static void handler_mask_sync(void) { __atomic_store_n(&handler_masks, 1, __ATOMIC_SEQ_CST); }
+ 
+ bool hao_probe_safe(const hao_thread *t)
+ {
+-    if (!t || t->sig_nest || t->sync_masked || __atomic_load_n(&probe_off, __ATOMIC_RELAXED)) return false;
+-    if (!__atomic_load_n(&handler_masks, __ATOMIC_RELAXED)) return true;
+-    /* the segment's mask, asked of the kernel at its first read (a mask call cannot fail with a NULL set) */
+-    hao_seg *seg = t->seg;
+-    if (!seg) return false;
+-    if (seg->sync_state == HAO_SYNC_UNKNOWN) {
+-        sigset_t cur;
+-        bool blocked = pthread_sigmask(SIG_BLOCK, NULL, &cur) || sigismember(&cur, SIGSEGV) == 1 || sigismember(&cur, SIGBUS) == 1;
+-        seg->sync_state = blocked ? HAO_SYNC_BLOCKED : HAO_SYNC_OPEN;
+-    }
+-    return seg->sync_state == HAO_SYNC_OPEN;
++    if (!t || t->sig_nest || __atomic_load_n(&probe_off, __ATOMIC_RELAXED)) return false;
++    /* outside a segment, with a native handler that may block them
++     * running: as before, do not probe */
++    if (!t->seg && __atomic_load_n(&handler_masks, __ATOMIC_RELAXED)) return false;
++    hao_thread *w = (hao_thread *)t;   /* this thread's own state */
++    if (w->probe_cache_valid && w->probe_cache_calls == t->native_calls &&
++        w->probe_cache_callbacks == t->callbacks && w->probe_cache_depth == t->depth &&
++        w->probe_cache_nest == t->sig_nest)
++        return w->probe_cache_safe;
++    /* the thread's mask as the kernel has it, not as the tracking
++     * believes it (a mask call cannot fail with a NULL set) */
++    sigset_t cur;
++    bool blocked = pthread_sigmask(SIG_BLOCK, NULL, &cur) || sigismember(&cur, SIGSEGV) == 1 || sigismember(&cur, SIGBUS) == 1;
++    w->sync_masked = blocked;
++    if (t->seg) t->seg->sync_state = blocked ? HAO_SYNC_BLOCKED : HAO_SYNC_OPEN;
++    w->probe_cache_calls = t->native_calls;
++    w->probe_cache_callbacks = t->callbacks;
++    w->probe_cache_depth = t->depth;
++    w->probe_cache_nest = t->sig_nest;
++    w->probe_cache_safe = !blocked;
++    w->probe_cache_valid = 1;
++    return !blocked;
+ }
+ 
+ /* xnu's handle_ux_exception (bsd/uxkern/ux_exception.c): a KERN_PROTECTION_FAILURE whose address lies in
+diff --git a/tests/guest/heapprobe.c b/tests/guest/heapprobe.c
+index c8d3350..9b841bd 100644
+--- a/tests/guest/heapprobe.c
++++ b/tests/guest/heapprobe.c
+@@ -9,10 +9,14 @@
+ //            invoked by libdispatch (must reach native code as a thunk); and on a
+ //            PROT_NONE page passed first, then mapped over (mmap) or made readable (mprotect)
+ //   masked   the same with SIGSEGV and SIGBUS blocked in the thread
++//   untracked the same blocked through __pthread_sigmask, which the
++//            mask tracking does not see (Zed's spin: hao_probe_safe
++//            must ask the kernel, not trust the tracking)
+ //   handler  the noise call inside a SIGUSR1 handler whose sa_mask is full
+ //   bench    ns per native call with 8 non-block heap values (stderr only)
+ // Usage: heapprobe [SECTION...] (default: noise blocks masked handler)
+ #include <dispatch/dispatch.h>
++#include <dlfcn.h>
+ #include <mach/mach_time.h>
+ #include <pthread.h>
+ #include <signal.h>
+@@ -141,6 +145,23 @@ static void masked(void)
+     sigprocmask(SIG_SETMASK, &o, NULL);
+ }
+ 
++static void untracked(void)
++{
++    int (*fn)(int, const sigset_t *, sigset_t *) =
++        (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_DEFAULT, "__pthread_sigmask");
++    if (!fn) { printf("untracked: no __pthread_sigmask\n"); return; }
++    sigset_t s, o;
++    sigemptyset(&s);
++    sigaddset(&s, SIGSEGV);
++    sigaddset(&s, SIGBUS);
++    fn(SIG_BLOCK, &s, &o);
++    fresh_values();
++    printf("untracked: ");
++    noise();
++    blocks();
++    fn(SIG_SETMASK, &o, NULL);
++}
++
+ static volatile long handler_r = -1;
+ static void on_usr1(int sig)
+ {
+@@ -189,13 +210,14 @@ int main(int argc, char **argv)
+     native12 = (fn12)(void *)labs;
+     make_values();
+     setvbuf(stdout, NULL, _IOLBF, 0);
+-    const char *all[] = {"noise", "blocks", "masked", "handler"};
+-    int n = argc > 1 ? argc - 1 : 4;
++    const char *all[] = {"noise", "blocks", "masked", "untracked", "handler"};
++    int n = argc > 1 ? argc - 1 : 5;
+     for (int i = 0; i < n; i++) {
+         const char *s = argc > 1 ? argv[i + 1] : all[i];
+         if (!strcmp(s, "noise")) noise();
+         else if (!strcmp(s, "blocks")) blocks();
+         else if (!strcmp(s, "masked")) masked();
++        else if (!strcmp(s, "untracked")) untracked();
+         else if (!strcmp(s, "handler")) handler();
+         else if (!strcmp(s, "bench")) bench();
+         else { fprintf(stderr, "unknown section %s\n", s); return 2; }

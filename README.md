@@ -66,6 +66,8 @@ In order, each step tested in QEMU before the laptop (the full log, with what fa
    [hao](https://github.com/lythka/hao)'s translation for its Apple-silicon-only programs, and fixes for what changed
    between 26 and 27 (sandbox profiles, process spawning, displays). Then a missing method that crashed Spotlight, and
    misaligned SSE instructions that crashed Maps, emulated in the kernel.
+   Four fixes to hao's translator by [Long0823-1](https://github.com/Long0823-1/Linux-Subsystem-for-macOS-ARM-Support),
+   fitted to the hao release used here: `x86/macos27/hao-fixes` (tested in the test machine, not yet on the laptop).
 7. **The GPU.** Metal calls go to `XnuCpuMetal.bundle`, through [metal2vulkan](https://github.com/steelbrain/metal2vulkan)
    and Mesa's Venus driver, to `xnudrmd` on Linux and the Intel GPU. WindowServer's surfaces are drawn in the GPU's own
    layout (six times faster than rows of pixels), and one copy a frame instead of two.

@@ -1,0 +1,166 @@
+Private QuartzCore/SkyLight/CoreGraphics BOOL functions are missing from
+hao-runtime's narrowret table (generated from SDK imports only).  Native
+x86_64 implementations of several of these return BOOL in AL only and
+leave nonzero garbage in the upper bits of EAX/RAX.  Without narrowret
+entries, hao's bridge passes the full register to translated arm64
+callers; a full-width w0 test then sees false results as true.
+
+Measured on Tahoe with an upper-RAX sentinel: _CGColorSpaceEqualToColorSpace,
+_CGRegionIsEmpty, _CGSRegionIsEmpty, _CGRegionIsRect and
+_CGRegionEqualToRegion returned AL-only results; the false results from
+_CGColorSpaceIsUncalibrated and _CGColorSpaceIsHLGBased carried a nonzero
+pointer-like upper value.  In Golden Gate, adding this 55-entry candidate set to
+libhao (sha256 2213df489f38579478af75c273bbde86b30b810e5b8d6c7f145baefffbd63a92),
+invalidating the prebuilt AOT caches, deploying to the System volume and
+rebooting made a fresh CAContext solid-colour layer render and, with the
+patched Dock/WallpaperAgent plus the entitled wallpaper helper, made the
+actual desktop wallpaper render across reboot.
+
+The exact single culprit has not been bisected; this patch intentionally
+registers the measured/plausible private BOOL imports from the
+QuartzCore/SkyLight rendering path as kind 'B' so the bridge zero-extends
+their results.  Entries stay sorted.  Apply on top of hao-runtime
+d25585f + hao-runtime-sdk26-compat.patch +
+hao-runtime-narrowret-iconservices.patch, rebuild libhao, regenerate the
+payload, and do not reuse AOT caches generated with an older libhao
+bridge (docs/status.md 2026-12-11).
+
+--- a/src/narrowret_gen.inc
++++ b/src/narrowret_gen.inc
+@@ -64,6 +64,7 @@
+     {"_AcquireIconRef", 's'},
+     {"_AudioComponentInstanceCanDo", 'C'},
+     {"_AudioObjectHasProperty", 'C'},
++    {"_BSEqualObjects", 'B'},
+     {"_BitTst", 'C'},
+     {"_CAFrameRateRangeIsEqualToRange", 'B'},
+     {"_CATransform3DEqualToTransform", 'B'},
+@@ -173,9 +174,18 @@
+     {"_CFWriteStreamSetProperty", 'C'},
+     {"_CGAffineTransformEqualToTransform", 'B'},
+     {"_CGAffineTransformIsIdentity", 'B'},
++    {"_CGAffineTransformIsRectilinear", 'B'},
++    {"_CGAffineTransformIsSingular", 'B'},
++    {"_CGColorCurveEqualToGammaCurve", 'B'},
+     {"_CGColorEqualToColor", 'B'},
++    {"_CGColorMatrixIsIdentity", 'B'},
++    {"_CGColorSpaceContainsFlexGTCInfo", 'B'},
++    {"_CGColorSpaceEqualToColorSpace", 'B'},
++    {"_CGColorSpaceEqualToColorSpaceIgnoringRange", 'B'},
+     {"_CGColorSpaceIsHDR", 'B'},
++    {"_CGColorSpaceIsHLGBased", 'B'},
+     {"_CGColorSpaceIsPQBased", 'B'},
++    {"_CGColorSpaceIsUncalibrated", 'B'},
+     {"_CGColorSpaceIsWideGamutRGB", 'B'},
+     {"_CGColorSpaceSupportsOutput", 'B'},
+     {"_CGColorSpaceUsesExtendedRange", 'B'},
+@@ -185,16 +195,21 @@
+     {"_CGDisplayModeIsUsableForDesktopGUI", 'B'},
+     {"_CGEventSourceKeyState", 'B'},
+     {"_CGEventTapIsEnabled", 'B'},
++    {"_CGFloatIsValid", 'B'},
+     {"_CGFontGetGlyphBBoxes", 'B'},
++    {"_CGFunctionIsIdentity", 'B'},
+     {"_CGImageDestinationCopyImageSource", 'B'},
+     {"_CGImageDestinationFinalize", 'B'},
+     {"_CGImageGetShouldInterpolate", 'B'},
++    {"_CGImageHasAlpha", 'B'},
+     {"_CGImageIsMask", 'B'},
++    {"_CGImageIsSubimage", 'B'},
+     {"_CGImageMetadataRegisterNamespaceForPrefix", 'B'},
+     {"_CGImageMetadataRemoveTagWithPath", 'B'},
+     {"_CGImageMetadataSetTagWithPath", 'B'},
+     {"_CGImageMetadataSetValueMatchingImageProperty", 'B'},
+     {"_CGImageMetadataSetValueWithPath", 'B'},
++    {"_CGImageTextureDataSupportsTiledLayout", 'B'},
+     {"_CGPDFArrayGetDictionary", 'B'},
+     {"_CGPDFArrayGetInteger", 'B'},
+     {"_CGPDFArrayGetName", 'B'},
+@@ -222,8 +237,20 @@
+     {"_CGPSConverterConvert", 'B'},
+     {"_CGPathContainsPoint", 'B'},
+     {"_CGPathEqualToPath", 'B'},
++    {"_CGPathIsArc", 'B'},
++    {"_CGPathIsEllipse", 'B'},
++    {"_CGPathIsEllipseWithTransform", 'B'},
+     {"_CGPathIsEmpty", 'B'},
++    {"_CGPathIsLine", 'B'},
++    {"_CGPathIsPrimitive", 'B'},
+     {"_CGPathIsRect", 'B'},
++    {"_CGPathIsRectWithTransform", 'B'},
++    {"_CGPathIsRegion", 'B'},
++    {"_CGPathIsRoundedRect", 'B'},
++    {"_CGPathIsRoundedRectWithTransform", 'B'},
++    {"_CGPathIsUnevenCornersRoundedRectWithTransform", 'B'},
++    {"_CGPatternIsColored", 'B'},
++    {"_CGPatternIsOpaque", 'B'},
+     {"_CGPointEqualToPoint", 'B'},
+     {"_CGPointMakeWithDictionaryRepresentation", 'B'},
+     {"_CGRectContainsPoint", 'B'},
+@@ -234,9 +261,23 @@
+     {"_CGRectIsInfinite", 'B'},
+     {"_CGRectIsNull", 'B'},
+     {"_CGRectMakeWithDictionaryRepresentation", 'B'},
++    {"_CGRegionContainsPoint", 'B'},
++    {"_CGRegionContainsRect", 'B'},
++    {"_CGRegionContainsRegion", 'B'},
++    {"_CGRegionEqualToRegion", 'B'},
++    {"_CGRegionIsEmpty", 'B'},
++    {"_CGRegionIsRect", 'B'},
++    {"_CGRegionIsValid", 'B'},
+     {"_CGRequestScreenCaptureAccess", 'B'},
++    {"_CGSRegionIsEmpty", 'B'},
++    {"_CGSRegionsEqual", 'B'},
+     {"_CGSizeEqualToSize", 'B'},
+     {"_CGSizeMakeWithDictionaryRepresentation", 'B'},
++    {"_CGXCurrentDisplayModeIsDeep", 'B'},
++    {"_CGXDisplayDeviceIsHMD", 'B'},
++    {"_CGXDisplayDeviceSurfaceIsReady", 'B'},
++    {"_CGXFullScreenAppIsRunning", 'B'},
++    {"_CGXIsHDREnabled", 'B'},
+     {"_CLLocationCoordinate2DIsValid", 'B'},
+     {"_CMBlockBufferIsRangeContiguous", 'C'},
+     {"_CMBufferQueueIsEmpty", 'C'},
+@@ -284,6 +325,8 @@
+     {"_ColorSyncUnregisterDevice", 'B'},
+     {"_CompositeIconRef", 's'},
+     {"_CopySpeechProperty", 's'},
++    {"_CoreDisplay_Display_IsReady", 'B'},
++    {"_CoreDisplay_IsXGPresent", 'B'},
+     {"_Count1Resources", 's'},
+     {"_CountVoices", 's'},
+     {"_CreateObjSpecifier", 's'},
+@@ -351,6 +394,8 @@
+     {"_ICDSendNotification", 's'},
+     {"_ICDSendNotificationAndWaitForReply", 's'},
+     {"_IODataQueueDataAvailable", 'C'},
++    {"_IOHIDEventIsAbsolute", 'B'},
++    {"_IOIteratorIsValid", 'B'},
+     {"_IOPMAllowsBackgroundTask", 'B'},
+     {"_IOPMAllowsPushServiceTask", 'B'},
+     {"_IOPMIsADarkWake", 'B'},
+@@ -358,7 +403,9 @@
+     {"_IOPMIsASleep", 'B'},
+     {"_IOPMIsAUserWake", 'B'},
+     {"_IOSurfaceAllowsPixelSizeCasting", 'C'},
++    {"_IOSurfaceHasDataProperty", 'B'},
+     {"_IOSurfaceIsInUse", 'C'},
++    {"_IOSurfaceSupportsProtectionOptions", 'B'},
+     {"_IOUSBGetEndpointAddress", 'C'},
+     {"_IOUSBGetEndpointDirection", 'C'},
+     {"_IOUSBGetEndpointMaxPacketSize", 'S'},
+@@ -554,6 +601,14 @@
+     {"_UseSpeechDictionary", 's'},
+     {"_VTDecompressionSessionCanAcceptFormatDescription", 'C'},
+     {"_VTIsStereoMVHEVCDecodeSupported", 'C'},
++    {"_WSDisplayIsCanonicalMirrorMaster", 'B'},
++    {"__CFMZEnabled", 'B'},
++    {"__CFRunLoopCurrentIsMain", 'B'},
++    {"__CGXIsAmbientDisplayEnabled", 'B'},
++    {"__CGXIsHDREnabled", 'B'},
++    {"__CGXIsHDRSupported", 'B'},
++    {"__CGXMachineSupportsLowPowerVideo", 'B'},
++    {"__LSIsActivationTokenValidForTarget", 'B'},
+     {"__availability_version_check", 'B'},
+     {"__dispatch_is_multithreaded", 'B'},
+     {"__dyld_shared_cache_contains_path", 'B'},

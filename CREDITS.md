@@ -13,6 +13,9 @@ Based on **[xnulinux](https://github.com/AFK-surf/xnulinux)** by Heyang Zhou and
 
 - **[hao](https://github.com/lythka/hao)** (MIT), which builds macOS 27 for Intel Macs: its translation for macOS 27's
   Apple-silicon-only programs, its sandbox-profile table and its display fixes are what let macOS 27 run here.
+- **[Linux Subsystem for macOS (ARM Support)](https://github.com/Long0823-1/Linux-Subsystem-for-macOS-ARM-Support)** by
+  Long0823-1 (MIT): four fixes to hao's translator (names in a library's list, yes/no answers, careful reads), in
+  `x86/macos27/hao-fixes` with their licence.
 
 ## The NVIDIA GPU
 

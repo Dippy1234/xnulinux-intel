@@ -1,0 +1,443 @@
+Export-trie empty edges: strict-prefix exports resolve.
+
+ld does not put a terminal on the node of a name that is a strict
+prefix of another export. The terminal sits on a child reached by an
+empty edge (""), beside the longer names' edges, and that child may
+itself carry edges for still longer names (libvlccore.9.dylib:
+_vlc_stream_Read's empty-edge child also leads to ReadBlock/ReadDir/
+ReadPartial, while ReadLine hangs off the parent; _config_ChainParse
+beside _config_ChainParseOptions is the plain case).
+
+hao-runtime treated empty edges as malformed or skipped them in every
+trie walker, so those exports never resolved: VLC 3.0.24 arm64 showed
+596 unresolved imports (29 unique symbols) in GoldenGate and its
+synthetic WAV transcode failed. Measured on the real dylibs with the
+old walk: libvlccore 32 of 760 exports unreachable (28 strict-prefix
+terminals plus 4 longer names through an empty-edge node), libvlc 5
+of 312.
+
+Fix all four walkers (src/dsc.c rev_walk already handled empty edges):
+- src/macho.c hao_image_export_info: search matching edges first, then
+  the empty edge, backtracking on a dead end.
+- src/bridge.c trie_has: same search.
+- src/bridge.c trie_walk_node: walk the empty-edge child with the same
+  name range and prefix length.
+- src/bridge.c trie_visit: recurse through empty edges at the same
+  name length instead of failing the traversal.
+Consecutive empty edges (16), search depth (512) and total nodes
+visited are capped in each walker, so a cyclic trie cannot loop.
+libhao carries a "hao-export-trie-empty-edge" marker string so kit
+completeness gates can refuse a payload built without this fix.
+tests/loader/test_macho.c gains synthetic prefix tries in both child
+orders, longer names through the empty-edge node, a backtracking case
+and an empty-edge cycle at the exhausted name.
+
+Apply on top of hao-runtime d25585f (independent of the sdk26,
+narrowret and app-identities patches; no file overlap), then rebuild
+libhao and regenerate the payload/kit hash chain
+(docs/hao-runtime-payload.md).
+
+diff --git a/src/bridge.c b/src/bridge.c
+index b9fca6a..118fc04 100644
+--- a/src/bridge.c
++++ b/src/bridge.c
+@@ -373,7 +373,7 @@ static int trie_info(const uint8_t *q, const uint8_t *end, uint64_t *off)
+  * an incomplete/malformed traversal never constitutes a successful proof. */
+ static bool trie_visit(const trie_t *t, const uint8_t *node, char name[4096],
+                        size_t length, uintptr_t base, hao_native_export_visitor visit,
+-                       void *context, unsigned *budget, unsigned depth)
++                       void *context, unsigned *budget, unsigned depth, unsigned empties)
+ {
+     if (!*budget || depth > 512 || node >= t->end) return false;
+     --*budget;
+@@ -396,44 +396,90 @@ static bool trie_visit(const trie_t *t, const uint8_t *node, char name[4096],
+     unsigned count = *q++;
+     for (unsigned k = 0; k < count; ++k) {
+         size_t len = strnlen((const char *)q,(size_t)(t->end - q));
+-        if (!len || len == (size_t)(t->end - q) || len >= 4096 - length) return false;
++        /* An empty edge leads to the node for the name ending here (a
++         * strict prefix of a longer export): its terminal, and possibly
++         * edges for still longer names. Consecutive empty edges are
++         * capped so a cycle cannot loop; budget/depth bound the rest. */
++        if (len == (size_t)(t->end - q) || len >= 4096 - length || (!len && empties >= 16)) return false;
+         memcpy(name + length,q,len);
+         q += len + 1;
+         uint64_t child = trie_uleb(&q,t->end,&ok);
+         if (!ok || child >= (uint64_t)(t->end - t->start) ||
+-            !trie_visit(t,t->start + child,name,length + len,base,visit,context,budget,depth + 1)) return false;
++            !trie_visit(t,t->start + child,name,length + len,base,visit,context,budget,depth + 1,len ? 0 : empties + 1)) return false;
+     }
+     return true;
+ }
+ 
+ /* Whether trie t has a terminal for name (any export kind). -1: the trie
+- * ended or looped before an answer. */
++ * ended, looped or was malformed before an answer. A strict-prefix
++ * export's terminal sits on a child reached by an empty edge, and that
++ * child may carry edges for longer names beside the parent's, so the
++ * search tries matching edges first, then the empty edge, backtracking
++ * on a dead end. Consecutive empty edges, depth and total nodes visited
++ * are capped. */
+ static int trie_has(const trie_t *t, const char *name)
+ {
+-    const uint8_t *node = t->start;
+-    for (unsigned steps = 0; steps < 4096 && node < t->end; steps++) {
+-        bool ok = true;
+-        const uint8_t *q = node;
+-        uint64_t term = trie_uleb(&q, t->end, &ok);
+-        if (!ok || term > (uint64_t)(t->end - q)) return -1;
+-        if (!*name) return term != 0;
+-        const uint8_t *c = q + term;
+-        if (c >= t->end) return -1;
+-        unsigned n = *c++;
+-        const uint8_t *next = NULL;
+-        for (unsigned k = 0; k < n; k++) {
+-            const char *e = (const char *)c;
+-            size_t el = strnlen(e, (size_t)(t->end - c));
+-            if (el == (size_t)(t->end - c)) return -1;
+-            c += el + 1;
+-            uint64_t child = trie_uleb(&c, t->end, &ok);
+-            if (!ok || child >= (uint64_t)(t->end - t->start)) return -1;
+-            if (el && !strncmp(name, e, el)) { name += el; next = t->start + child; break; }
++    typedef struct {
++        const uint8_t *node, *scan, *empty;
++        const char *s;
++        unsigned empties, remaining;
++        bool started, empty_tried;
++    } frame_t;
++    frame_t stack[512];
++    unsigned sp = 0, budget = 8192;
++    bool malformed = false;
++    stack[sp++] = (frame_t){ t->start, NULL, NULL, name, 0, 0, false, false };
++    while (sp) {
++        frame_t *f = &stack[sp - 1];
++        if (!f->started) {
++            f->started = true;
++            if (!budget--) return -1;
++            bool ok = true;
++            const uint8_t *q = f->node;
++            uint64_t term = trie_uleb(&q, t->end, &ok);
++            if (!ok || term > (uint64_t)(t->end - q)) { malformed = true; sp--; continue; }
++            if (!*f->s && term) return 1;
++            const uint8_t *c = q + term;
++            if (c >= t->end) { malformed = true; sp--; continue; }
++            f->remaining = *c++;
++            f->scan = c;
+         }
+-        if (!next) return 0;
+-        node = next;
++        const uint8_t *match = NULL;
++        size_t match_len = 0;
++        bool bad = false;
++        while (f->remaining) {
++            f->remaining--;
++            const char *e = (const char *)f->scan;
++            size_t el = strnlen(e, (size_t)(t->end - f->scan));
++            if (el == (size_t)(t->end - f->scan)) { bad = true; break; }
++            f->scan += el + 1;
++            bool ok = true;
++            uint64_t child = trie_uleb(&f->scan, t->end, &ok);
++            if (!ok || child >= (uint64_t)(t->end - t->start)) { bad = true; break; }
++            if (!el) { if (!f->empty) f->empty = t->start + child; continue; }
++            if (!strncmp(f->s, e, el)) { match = t->start + child; match_len = el; break; }
++        }
++        if (bad) { malformed = true; sp--; continue; }
++        if (match) {
++            if (sp == 512) return -1;
++            const char *s = f->s + match_len;
++            stack[sp++] = (frame_t){ match, NULL, NULL, s, 0, 0, false, false };
++            continue;
++        }
++        if (f->empty && !f->empty_tried) {
++            f->empty_tried = true;
++            if (f->empties < 16) {
++                if (sp == 512) return -1;
++                const uint8_t *empty = f->empty;
++                const char *s = f->s;
++                unsigned empties = f->empties + 1;
++                stack[sp++] = (frame_t){ empty, NULL, NULL, s, empties, 0, false, false };
++                continue;
++            }
++        }
++        sp--;
+     }
+-    return -1;
++    return malformed ? -1 : 0;
+ }
+ 
+ /* Whether any image dyld has loaded exports name (_name in the trie), in
+@@ -469,7 +515,7 @@ bool hao_bridge_native_exports(const void *address, hao_native_export_visitor vi
+         !trie_of(info.dli_fbase,&t)) return false;
+     unsigned budget = 1u << 22;
+     char name[4096];
+-    return trie_visit(&t,t.start,name,0,(uintptr_t)info.dli_fbase,visit,context,&budget,0);
++    return trie_visit(&t,t.start,name,0,(uintptr_t)info.dli_fbase,visit,context,&budget,0,0);
+ }
+ 
+ /*
+@@ -494,7 +540,7 @@ static size_t name_bound(trie_name_fn nm, const void *ctx, size_t lo, size_t hi,
+ }
+ 
+ static void trie_walk_node(const trie_t *t, const uint8_t *node, trie_name_fn nm, const void *nctx, size_t lo, size_t hi,
+-                           size_t pl, trie_hit_fn hit, void *hctx, unsigned *budget, unsigned depth)
++                           size_t pl, trie_hit_fn hit, void *hctx, unsigned *budget, unsigned depth, unsigned empties)
+ {
+     if (!*budget || depth > 512 || node >= t->end) return;
+     --*budget;
+@@ -518,18 +564,28 @@ static void trie_walk_node(const trie_t *t, const uint8_t *node, trie_name_fn nm
+         c += el + 1;
+         uint64_t child = trie_uleb(&c, t->end, &ok);
+         if (!ok || child >= (uint64_t)(t->end - t->start)) return;
+-        if (!el) continue;
++        if (!el) {
++            /* Empty edge: the node for the name equal to the path (a
++             * strict prefix of a longer export). Its terminal is that
++             * name, and it may carry edges for longer names beside this
++             * node's, so walk it with the same range and prefix length.
++             * Consecutive empty edges are capped; budget/depth bound
++             * the rest. */
++            if (empties < 16)
++                trie_walk_node(t, t->start + child, nm, nctx, lo, hi, pl, hit, hctx, budget, depth + 1, empties + 1);
++            continue;
++        }
+         size_t a = name_bound(nm, nctx, lo, hi, pl, e, el, false);
+         if (a == hi || strncmp(nm(nctx, a) + pl, e, el)) continue;
+         size_t b = name_bound(nm, nctx, a, hi, pl, e, el, true);
+-        trie_walk_node(t, t->start + child, nm, nctx, a, b, pl + el, hit, hctx, budget, depth + 1);
++        trie_walk_node(t, t->start + child, nm, nctx, a, b, pl + el, hit, hctx, budget, depth + 1, 0);
+     }
+ }
+ 
+ static void trie_walk(const trie_t *t, trie_name_fn nm, const void *nctx, size_t n, trie_hit_fn hit, void *hctx)
+ {
+     unsigned budget = 1u << 22;
+-    if (n) trie_walk_node(t, t->start, nm, nctx, 0, n, 0, hit, hctx, &budget, 0);
++    if (n) trie_walk_node(t, t->start, nm, nctx, 0, n, 0, hit, hctx, &budget, 0, 0);
+ }
+ 
+ static void unit_reject(const char *name, const char *why)
+diff --git a/src/macho.c b/src/macho.c
+index f2b89bc..4830673 100644
+--- a/src/macho.c
++++ b/src/macho.c
+@@ -171,58 +171,116 @@ static uint64_t read_uleb(const uint8_t **p, const uint8_t *end, bool *bad)
+     }
+ }
+ 
+-/* Export-trie lookup. Every step consumes at least one byte of `name` (an
+- * empty edge is malformed), so the walk ends after at most strlen(name)+1
+- * nodes whatever the trie's shape, cycles included. */
++/* Export-trie lookup. A name that is a strict prefix of another export
++ * has no terminal on its own node: ld puts that terminal on a child
++ * reached by an empty edge (""), beside the longer names' edges, and
++ * that child may itself carry edges for still longer names (libvlccore:
++ * _vlc_stream_Read's empty-edge child also leads to ReadBlock/ReadDir/
++ * ReadPartial, while ReadLine hangs off the parent). So a lookup tries
++ * the matching edge first and the empty edge as a fallback, backtracking
++ * if a branch dead-ends. Consecutive empty edges, the search depth and
++ * the total nodes visited are all capped, so the walk ends whatever the
++ * trie's shape, cycles included. Returns the terminal node, or NULL. */
++/* Kit completeness gates check for this marker so a payload built
++ * without the empty-edge fix cannot look complete. */
++__attribute__((used, section("__TEXT,__hao_trie")))
++static const char hao_export_trie_empty_edge_marker[] = "hao-export-trie-empty-edge";
++
++typedef struct {
++    const uint8_t *node, *scan, *empty;
++    const char *s;
++    unsigned empties, remaining;
++    bool started, empty_tried;
++} export_frame;
++
++static const uint8_t *export_trie_terminal(const uint8_t *start, const uint8_t *end, const char *name)
++{
++    export_frame stack[512];
++    unsigned sp = 0, budget = 8192;
++    stack[sp++] = (export_frame){ start, NULL, NULL, name, 0, 0, false, false };
++    while (sp) {
++        export_frame *f = &stack[sp - 1];
++        if (!f->started) {
++            f->started = true;
++            if (!budget--) return NULL;
++            const uint8_t *q = f->node;
++            bool bad = false;
++            uint64_t term = read_uleb(&q, end, &bad);
++            if (bad || term > (uint64_t)(end - q)) { sp--; continue; }
++            if (*f->s == 0 && term) return f->node;
++            q += term;
++            if (q >= end) { sp--; continue; }
++            f->remaining = *q++;
++            f->scan = q;
++        }
++        const uint8_t *match = NULL;
++        size_t match_len = 0;
++        bool malformed = false;
++        while (f->remaining) {
++            f->remaining--;
++            const char *edge = (const char *)f->scan;
++            size_t len = strnlen(edge, (size_t)(end - f->scan));
++            if (len == (size_t)(end - f->scan)) { malformed = true; break; }   /* unterminated edge */
++            f->scan += len + 1;
++            bool bad = false;
++            uint64_t child = read_uleb(&f->scan, end, &bad);
++            if (bad || child >= (uint64_t)(end - start)) { malformed = true; break; }
++            if (!len) { if (!f->empty) f->empty = start + child; continue; }
++            if (!strncmp(f->s, edge, len)) { match = start + child; match_len = len; break; }
++        }
++        if (malformed) { sp--; continue; }
++        if (match) {
++            if (sp == 512) return NULL;
++            const char *s = f->s + match_len;
++            stack[sp++] = (export_frame){ match, NULL, NULL, s, 0, 0, false, false };
++            continue;
++        }
++        if (f->empty && !f->empty_tried) {
++            f->empty_tried = true;
++            if (f->empties < 16) {
++                if (sp == 512) return NULL;
++                const uint8_t *empty = f->empty;
++                const char *s = f->s;
++                unsigned empties = f->empties + 1;
++                stack[sp++] = (export_frame){ empty, NULL, NULL, s, empties, 0, false, false };
++                continue;
++            }
++        }
++        sp--;
++    }
++    return NULL;
++}
++
+ int hao_image_export_info(hao_image *img, const char *name, uint64_t *addr, int *ordinal, const char **import_name)
+ {
+     const uint8_t *start = img->exports_trie;
+     if (!start || !img->exports_trie_size) return HAO_EXPORT_NONE;
+-    const uint8_t *end = start + img->exports_trie_size, *p = start;
+-    const char *s = name;
++    const uint8_t *end = start + img->exports_trie_size;
++    const uint8_t *p = export_trie_terminal(start, end, name);
++    if (!p) return HAO_EXPORT_NONE;
++    const uint8_t *q = p;
+     bool bad = false;
+-    for (;;) {
+-        const uint8_t *q = p;
+-        uint64_t term = read_uleb(&q, end, &bad);
+-        if (bad || term > (uint64_t)(end - q)) return HAO_EXPORT_NONE;
+-        const uint8_t *children = q + term;
+-        if (*s == 0) {
+-            if (!term) return HAO_EXPORT_NONE;
+-            uint64_t flags = read_uleb(&q, children, &bad);
+-            if (bad) return HAO_EXPORT_NONE;
+-            if (flags & EXPORT_SYMBOL_FLAGS_REEXPORT) {
+-                uint64_t ord = read_uleb(&q, children, &bad);
+-                if (bad || ord > (uint64_t)img->ndeps || q >= children) return HAO_EXPORT_NONE;
+-                const char *imp = (const char *)q;
+-                size_t len = strnlen(imp, (size_t)(children - q));
+-                if (len == (size_t)(children - q)) return HAO_EXPORT_NONE;   /* unterminated */
+-                if (ordinal) *ordinal = (int)ord;
+-                if (import_name) *import_name = len ? imp : NULL;
+-                return HAO_EXPORT_REEXPORT;
+-            }
+-            uint64_t off = read_uleb(&q, children, &bad);   /* stub-and-resolver: use the stub */
+-            if (bad) return HAO_EXPORT_NONE;
+-            if ((flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) { *addr = off; return HAO_EXPORT_ADDR; }
+-            if (off >= img->vmsize && !hao_image_extent(img, img->base + off)) return HAO_EXPORT_NONE;
+-            *addr = img->base + off;
+-            return HAO_EXPORT_ADDR;
+-        }
+-        q = children;
+-        if (q >= end) return HAO_EXPORT_NONE;
+-        uint8_t nchild = *q++;
+-        const uint8_t *next = NULL;
+-        for (uint8_t k = 0; k < nchild; k++) {
+-            const char *edge = (const char *)q;
+-            size_t len = strnlen(edge, (size_t)(end - q));
+-            if (len == 0 || len == (size_t)(end - q)) return HAO_EXPORT_NONE;   /* empty or unterminated edge */
+-            q += len + 1;
+-            uint64_t child = read_uleb(&q, end, &bad);
+-            if (bad || child >= img->exports_trie_size) return HAO_EXPORT_NONE;
+-            if (!strncmp(s, edge, len)) { s += len; next = start + child; break; }
+-        }
+-        if (!next) return HAO_EXPORT_NONE;
+-        p = next;
++    uint64_t term = read_uleb(&q, end, &bad);
++    if (bad || !term || term > (uint64_t)(end - q)) return HAO_EXPORT_NONE;
++    const uint8_t *children = q + term;
++    uint64_t flags = read_uleb(&q, children, &bad);
++    if (bad) return HAO_EXPORT_NONE;
++    if (flags & EXPORT_SYMBOL_FLAGS_REEXPORT) {
++        uint64_t ord = read_uleb(&q, children, &bad);
++        if (bad || ord > (uint64_t)img->ndeps || q >= children) return HAO_EXPORT_NONE;
++        const char *imp = (const char *)q;
++        size_t len = strnlen(imp, (size_t)(children - q));
++        if (len == (size_t)(children - q)) return HAO_EXPORT_NONE;   /* unterminated */
++        if (ordinal) *ordinal = (int)ord;
++        if (import_name) *import_name = len ? imp : NULL;
++        return HAO_EXPORT_REEXPORT;
+     }
++    uint64_t off = read_uleb(&q, children, &bad);   /* stub-and-resolver: use the stub */
++    if (bad) return HAO_EXPORT_NONE;
++    if ((flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) { *addr = off; return HAO_EXPORT_ADDR; }
++    if (off >= img->vmsize && !hao_image_extent(img, img->base + off)) return HAO_EXPORT_NONE;
++    *addr = img->base + off;
++    return HAO_EXPORT_ADDR;
+ }
+ 
+ bool hao_image_export(hao_image *img, const char *name, uint64_t *addr)
+diff --git a/tests/loader/test_macho.c b/tests/loader/test_macho.c
+index 1f5808b..1c96c70 100644
+--- a/tests/loader/test_macho.c
++++ b/tests/loader/test_macho.c
+@@ -1044,9 +1044,51 @@ int main(int argc, char **argv)
+             static const uint8_t trunc[] = {0x80};
+             img->exports_trie = trunc; img->exports_trie_size = sizeof trunc;
+             bool c5 = !hao_image_export(img, "_x", &a);
++            img->exports_trie = cyc; img->exports_trie_size = sizeof cyc;
++            bool c6 = !hao_image_export(img, "", &a);   /* empty-edge cycle at the exhausted name */
+             printf("%s exports trie: empty-edge cycle, name-consuming cycle, child past the end, terminal outside, truncated uleb\n",
+-                   c1 && c2 && c3 && c4 && c5 ? "PASS" : "FAIL");
+-            (c1 && c2 && c3 && c4 && c5) ? passes++ : fails++;
++                   c1 && c2 && c3 && c4 && c5 && c6 ? "PASS" : "FAIL");
++            (c1 && c2 && c3 && c4 && c5 && c6) ? passes++ : fails++;
++            /* A strict-prefix export (_foo) beside longer ones: ld puts
++             * _foo's terminal on an empty-edge child of the _foo node, in
++             * either child order, and that child may itself carry edges
++             * for still longer names (_foobaz, beside _foobar on the
++             * parent). All three names must resolve. */
++            static const uint8_t prefix1[] = {          /* "bar" edge first, then "" */
++                0, 1, '_', 'f', 'o', 'o', 0, 8,
++                0, 2, 'b', 'a', 'r', 0, 17, 0, 21,
++                2, 0, 0x40, 0,
++                2, 0, 0x50, 1, 'b', 'a', 'z', 0, 30,
++                2, 0, 0x60, 0 };
++            static const uint8_t prefix2[] = {          /* "" edge first, then "bar" */
++                0, 1, '_', 'f', 'o', 'o', 0, 8,
++                0, 2, 0, 17, 'b', 'a', 'r', 0, 30,
++                2, 0, 0x50, 1, 'b', 'a', 'z', 0, 26,
++                2, 0, 0x60, 0,
++                2, 0, 0x40, 0 };
++            /* The matching edge dead-ends (_foobar only via the empty
++             * edge, _foobarbaz via the matching one): backtrack. */
++            static const uint8_t prefix3[] = {
++                0, 1, '_', 'f', 'o', 'o', 0, 8,
++                0, 2, 'b', 'a', 'r', 0, 17, 0, 24,
++                0, 1, 'b', 'a', 'z', 0, 33,
++                2, 0, 0x50, 1, 'b', 'a', 'r', 0, 37,
++                2, 0, 0x60, 0,
++                2, 0, 0x40, 0 };
++            bool pfx = true;
++            const uint8_t *tries[3] = { prefix1, prefix2, prefix3 };
++            const uint32_t trie_sizes[3] = { sizeof prefix1, sizeof prefix2, sizeof prefix3 };
++            for (int k = 0; k < 3; k++) {
++                img->exports_trie = tries[k]; img->exports_trie_size = trie_sizes[k];
++                uint64_t afoo = 0, abar = 0, abaz = 0;
++                pfx = pfx && hao_image_export(img, "_foo", &afoo) && afoo == img->base + 0x50 &&
++                      hao_image_export(img, "_foobar", &abar) && abar == img->base + 0x40 &&
++                      hao_image_export(img, k < 2 ? "_foobaz" : "_foobarbaz", &abaz) && abaz == img->base + 0x60 &&
++                      !hao_image_export(img, "_fo", &a) && !hao_image_export(img, "_foob", &a) &&
++                      !hao_image_export(img, "_foobarx", &a) && !hao_image_export(img, "_foobazx", &a);
++            }
++            printf("%s exports trie: strict-prefix export via empty edge, both child orders, longer names through it, backtracking\n", pfx ? "PASS" : "FAIL");
++            pfx ? passes++ : fails++;
+             img->exports_trie = saved; img->exports_trie_size = saved_n;
+             hao_unload_image(img);
+         }

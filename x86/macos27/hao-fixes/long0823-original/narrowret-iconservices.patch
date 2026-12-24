@@ -1,0 +1,24 @@
+IconServices private BOOL functions are missing from the narrowret table
+(it is generated from SDK imports only).  Native x86_64 _ISProcessIsRoot
+returns BOOL in AL only, leaving garbage in the upper bits of EAX; without
+a narrowret entry the bridge passes all of EAX to the arm64 caller, whose
+`cbz w0` then sees a nonzero "root" result.  The per-user iconservicesagent
+therefore misidentifies itself as root and rejects every uid>500 peer
+(NSXPCConnectionInterrupted / 4097, placeholder icons in Finder/Dock/
+System Settings).  Register both private IconServices BOOL functions as
+kind 'B' so the bridge zero-extends the result.  Entries stay sorted.
+
+Apply on top of hao-runtime d25585f + hao-runtime-sdk26-compat.patch,
+then rebuild and regenerate the payload (docs/hao-runtime-payload.md).
+
+--- a/src/narrowret_gen.inc
++++ b/src/narrowret_gen.inc
+@@ -365,6 +365,8 @@
+     {"_IOUSBGetEndpointSynchronizationType", 'C'},
+     {"_IOUSBGetEndpointType", 'C'},
+     {"_IOUSBGetEndpointUsageType", 'C'},
++    {"_ISProcessIsRoot", 'B'},
++    {"_ISShouldSkipCacheForIcon", 'B'},
+     {"_InvalidateFolderDescriptorCache", 's'},
+     {"_IsCmdChar", 'C'},
+     {"_IsProcessVisible", 'C'},
