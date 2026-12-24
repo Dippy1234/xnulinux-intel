@@ -98,4 +98,8 @@ license. Credits: [`CREDITS.md`](CREDITS.md), among them Apple's [XNU](https://g
 
 Based on [xnulinux](https://github.com/AFK-surf/xnulinux) by Heyang Zhou and contributors.
 
+**Making your own version?** You are welcome to. Please give it a new name, say that you changed it, and credit both
+"xnulinux by Heyang Zhou and contributors" and "xnulinux-intel by [Dippy](https://github.com/Dippy1234/xnulinux-intel)".
+This is a request; the licenses above decide what is allowed and required.
+
 The screenshot shows Apple's macOS interface, which is Apple's. Apple, macOS, Metal and XNU are trademarks of Apple Inc.
