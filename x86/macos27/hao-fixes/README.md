@@ -57,8 +57,9 @@ them again about two minutes after the next sign-in.
 - In the test machine (QEMU with the laptop's settings, a copy of the laptop's macOS 27.2.1 disk, 24 December 2026): login
   screen, sign-in, desktop, Dock icons, widgets and Safari; no panic. hao's service made the saved translations again:
   966 programs, 0 failed, in about two minutes.
-- Not yet seen: the laptop itself, and whether the menu-bar crash, a helper that keeps a core busy, or blank icons improve.
-  This page will say so when it is known.
+- On the laptop (Razer Blade 15, 24 December 2026): installed as an update; the owner used it and reports it looks good.
+  That first run lasted about two minutes, with no panic. Not measured yet: whether the menu-bar crash, a helper that keeps
+  a core busy, or blank icons improve, and how long the saved translations take to be made again on the laptop.
 
 Long0823-1's other fixes (VLC/Electron/Homebrew, a VideoToolbox callback, 16 KB slides, bare dlopen, app identities, code
 written while running) are not compared yet. Their AVX-512 fix is not needed on hardware that has AVX-512BW.
