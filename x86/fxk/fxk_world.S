@@ -519,6 +519,7 @@ SYM_CODE_END(fxk_xnu_syscall_entry)
 
 SYM_CODE_START(fxk_syscall_entry)
 	swapgs
+	stac
 	pushq	%rax
 	rdpid	%rax
 	andl	$0x3f, %eax
@@ -528,6 +529,7 @@ SYM_CODE_START(fxk_syscall_entry)
 	movq	fxk_user_rsp_table(,%rax,8), %rsp
 	addq	$8, %rsp
 	movq	%rsp, fxk_user_rsp_table(,%rax,8)
+	clac
 	shlq	$12, %rax
 	movabs	$FXK_PCPU_VA, %rsp
 	addq	%rax, %rsp
